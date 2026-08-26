@@ -49,6 +49,11 @@ cron.schedule("*/30 * * * * *", async () => {
     console.log(`[startup] loaded ${todaysCard.length} meetings`);
   } catch (err) {
     console.error("[startup] fetchTodaysCard failed:", err.message);
+    if (err.response) {
+      console.error("[startup] response status:", err.response.status);
+      console.error("[startup] response headers:", JSON.stringify(err.response.headers));
+      console.error("[startup] response body (first 500 chars):", String(err.response.data).slice(0, 500));
+    }
   }
 })();
 
