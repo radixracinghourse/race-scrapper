@@ -75,6 +75,8 @@ CALL_METHOD
 ;`.trim();
 }
 
+const OWNER_BADGE = process.env.RACE_MARKET_OWNER_BADGE;
+
 function buildCreateRaceManifestString(horseNumbers, closeTimeUnix) {
   const horsesArg = horseNumbers.map(n => `${n}u8`).join(", ");
   return `
@@ -86,7 +88,7 @@ CALL_METHOD
 CALL_METHOD
     Address("${ORACLE_ACCOUNT}")
     "create_proof_of_amount"
-    Address("${ORACLE_BADGE}")
+    Address("${OWNER_BADGE}")
     Decimal("1")
 ;
 CALL_METHOD
