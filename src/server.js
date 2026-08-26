@@ -1,0 +1,56 @@
+import express from "express";
+import cron from "node-cron";
+import 'dotenv/config';
+import { fetchTodaysCard, fetchConfirmedResult } from "./scraper.js";
+import { buildCreateRaceManifest, buildSubmitResultManifest, buildFinalizeManifest, submitManifest } from "./oracle.js";
+
+const app = express();
+app.use(express.json());
+
+// In-memory cache the frontend reads from — avoids hitting the
+// scraper on every page load, and avoids exposing scraper internals
+// to the client.
+let todaysCard = [];
+
+app.get("/api/races/today", (req, res) => {
+  res.json(todaysCard);
+});
+
+app.get("/health", (req, res) => res.json({ ok: true }));
+
+// Pull the racecard once a day, early morning.
+cron.schedule("0 6 * * *", async () => {
+  console.log("[cron] fetching today's card");
+  todaysCard = await fetchTodaysCard();
+  // TODO: for each race, call create_race() via oracle.js and store
+  // the returned race_id back onto the race object in todaysCard.
+});
+
+// Poll for results every 30s. In production this should only poll
+// races whose scheduled off-time has just passed, not everything.
+cron.schedule("*/30 * * * * *", async () => {
+  for (const race of todaysCard) {
+    if (race.resultSubmitted) continue;
+    const result = await fetchConfirmedResult(race.course, race.time);
+    if (result) {
+      console.log(`[cron] confirmed result for ${race.course} ${race.time}:`, result);
+      // TODO: submitManifest(buildSubmitResultManifest(race.id, result.first, result.second, result.third))
+      race.resultSubmitted = true;
+    }
+  }
+});
+
+// Fetch once immediately on boot, don't wait for the 6am cron —
+// otherwise the API stays empty until the next scheduled run.
+(async () => {
+  console.log("[startup] fetching today's card");
+  try {
+    todaysCard = await fetchTodaysCard();
+    console.log(`[startup] loaded ${todaysCard.length} meetings`);
+  } catch (err) {
+    console.error("[startup] fetchTodaysCard failed:", err.message);
+  }
+})();
+
+const port = process.env.PORT || 3000;
+app.listen(port, () => console.log(`race-scraper listening on :${port}`));
