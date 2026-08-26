@@ -126,7 +126,7 @@ async function signAndSubmit(manifestString) {
         tipPercentage: 0
       })
       .manifest(manifest)
-      .notarize(async (hash) => privateKey.signToSignature(hash))
+      .notarize((hash) => privateKey.signToSignature(hash))
   );
 
   const compiled = await transaction.compile();

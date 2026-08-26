@@ -91,7 +91,7 @@ app.get("/api/debug/step-by-step", async (req, res) => {
       raw: JSON.parse(JSON.stringify(testSig))
     });
 
-    const notarized = await builder.notarize(async (hash) => privateKey.signToSignature(hash));
+    const notarized = await builder.notarize((hash) => privateKey.signToSignature(hash));
     steps.push({
       step: "notarize() done",
       notarySignatureKeys: Object.keys(notarized.notarySignature || {}),
