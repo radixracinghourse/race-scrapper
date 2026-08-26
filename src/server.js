@@ -23,7 +23,8 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 app.get("/api/debug/raw-html", async (req, res) => {
   try {
     const { fetchRawHtml } = await import("./scraper.js");
-    const html = await fetchRawHtml("https://www.racingpost.com/racecards/");
+    const target = req.query.url || "https://www.racingpost.com/racecards/";
+    const html = await fetchRawHtml(target);
     res.type("text/plain").send(html);
   } catch (err) {
     res.status(500).json({ error: err.message });
