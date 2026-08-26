@@ -129,12 +129,12 @@ async function signAndSubmit(manifestString) {
       .notarize(async (hash) => privateKey.signToSignature(hash))
   );
 
-  const compiled = await RadixEngineToolkit.NotarizedTransaction.compile(transaction);
+  const compiled = await transaction.compile();
   const submitResult = await gateway.transaction.innerClient.transactionSubmit({
     transactionSubmitRequest: { notarized_transaction_hex: Buffer.from(compiled).toString("hex") }
   });
 
-  const intentHash = await RadixEngineToolkit.NotarizedTransaction.intentHash(transaction);
+  const intentHash = await transaction.intentHash();
   console.log("[oracle] submitted, intent hash:", intentHash.id, submitResult);
   return intentHash.id;
 }
