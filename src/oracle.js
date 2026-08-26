@@ -107,7 +107,7 @@ CALL_METHOD
 async function signAndSubmit(manifestString) {
   const currentEpoch = await gateway.status.getCurrent().then(s => s.ledger_state.epoch);
   const privateKey = getOraclePrivateKey();
-  const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex);
+  const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex());
 
   const transaction = await TransactionBuilder.new().then(builder =>
     builder
