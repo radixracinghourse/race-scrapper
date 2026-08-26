@@ -55,105 +55,100 @@ function extractRealImageUrl(proxiedSrc) {
   }
 }
 
-function slugify(name) {
-  return name
-    .replace(/\([^)]*\)/g, "")           // drop "(AW)", "(IRE)" etc
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
 function todayDateString() {
   const d = new Date();
   return d.toISOString().slice(0, 10); // YYYY-MM-DD
 }
 
-// Step 1: list every meeting today (course name, photo, id) from the
-// overview page — race-level times are NOT reliably present here
-// because only the first meeting is auto-expanded.
-async function listTodaysMeetings() {
-  const html = await fetchHtml(`${RACINGPOST_BASE}/racecards/`);
-  const $ = cheerio.load(html);
-
-  const meetings = [];
-  $("[data-testid^='Container__MeetingHeader__']").each((_, el) => {
-    const testId = $(el).attr("data-testid") || "";
-    const courseId = testId.replace("Container__MeetingHeader__", "");
-    const nameEl = $(el).find("[data-testid='Text__MeetingTitle']");
-    const courseName = nameEl.text().trim();
-    if (!courseId || !courseName) return;
-
-    const img = $(el).find("img[src*='course-photos']").first();
-    const coursePhotoUrl = img.length ? extractRealImageUrl(img.attr("src")) : null;
-
-    meetings.push({
-      courseId,
-      course: courseName,
-      slug: slugify(courseName),
-      coursePhotoUrl
-    });
-  });
-  return meetings;
+// Racing Post (Next.js) embeds the full page state as JSON in
+// <script id="__NEXT_DATA__">. Parsing that directly is far more
+// reliable than guessing CSS selectors — one fetch gets every
+// meeting + every race's title/time/class/going/runner-count at once.
+function extractNextData(html) {
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!match) throw new Error("__NEXT_DATA__ script not found — page structure may have changed");
+  return JSON.parse(match[1]);
 }
 
-// Step 2: visit each meeting's own page to get individual race times
-// + links, which ARE reliably present there (not gated behind an
-// expand click).
-async function fetchMeetingRaces(meeting, date) {
-  const meetingUrl = `${RACINGPOST_BASE}/racecards/${meeting.courseId}/${meeting.slug}/${date}/`;
-  const html = await fetchHtml(meetingUrl);
+// The state tree's exact path under pageProps can shift between
+// Racing Post deploys, so search for it by shape (has byDate) rather
+// than a single hardcoded path.
+function findMeetingsByDate(node, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 6) return null;
+  if (node.byDate && typeof node.byDate === "object") return node.byDate;
+  for (const key of Object.keys(node)) {
+    const found = findMeetingsByDate(node[key], depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+// Photo URLs aren't in the JSON data — only in <img> tags on the
+// overview page. The filename pattern isn't consistent enough to
+// guess (GB-10-f.jpg vs IRE-176.jpg vs ARO.jpg), so we read the real
+// src instead, matched to each meeting via its data-testid.
+function extractCoursePhotos(html) {
   const $ = cheerio.load(html);
-
-  const races = [];
-  $("a[href*='/racecards/']").each((_, a) => {
-    const href = $(a).attr("href") || "";
-    const idMatch = href.match(/\/racecards\/(\d+)\/([^/]+)\/(\d{4}-\d{2}-\d{2})\/(\d+)/);
-    if (!idMatch) return;
-
-    const text = $(a).text().trim();
-    const timeMatch = text.match(/^(\d{2}:\d{2})/);
-    if (!timeMatch) return;
-
-    races.push({
-      time: timeMatch[1],
-      title: text.replace(timeMatch[1], "").trim(),
-      sourceUrl: `${RACINGPOST_BASE}${href}`,
-      courseId: idMatch[1],
-      date: idMatch[3],
-      raceId: idMatch[4]
-    });
+  const photos = {};
+  $("[data-testid^='Container__MeetingHeader__']").each((_, el) => {
+    const meetingId = $(el).attr("data-testid").replace("Container__MeetingHeader__", "");
+    const img = $(el).find("img[src*='course-photos']").first();
+    if (img.length) {
+      photos[meetingId] = extractRealImageUrl(img.attr("src"));
+    }
   });
-
-  // de-dupe (the page structure can repeat the same link in mobile
-  // + desktop variants of the same component)
-  const seen = new Set();
-  return races.filter(r => {
-    if (seen.has(r.raceId)) return false;
-    seen.add(r.raceId);
-    return true;
-  });
+  return photos;
 }
 
 export async function fetchTodaysCard() {
   const date = todayDateString();
-  const meetings = await listTodaysMeetings();
+  const html = await fetchHtml(`${RACINGPOST_BASE}/racecards/`);
+  const coursePhotos = extractCoursePhotos(html);
 
-  const result = [];
-  for (const meeting of meetings) {
-    try {
-      const races = await fetchMeetingRaces(meeting, date);
-      if (races.length > 0) {
-        result.push({
-          course: meeting.course,
-          coursePhotoUrl: meeting.coursePhotoUrl,
-          races
-        });
-      }
-    } catch (err) {
-      console.error(`[scraper] failed fetching races for ${meeting.course}:`, err.message);
-    }
+  const nextData = extractNextData(html);
+  const byDate = findMeetingsByDate(nextData.props?.pageProps);
+  if (!byDate || !byDate[date]) {
+    console.error("[scraper] no meetings data found for", date);
+    return [];
   }
+
+  const { meetings, races } = byDate[date];
+  const result = [];
+
+  for (const meetingId of meetings.meetingIds) {
+    const m = meetings.byMeetingId[meetingId];
+    if (!m || m.isMeetingAbandoned) continue;
+
+    const meetingRaces = (m.raceIds || [])
+      .map(id => races.byRaceId[id])
+      .filter(Boolean)
+      .map(r => ({
+        time: r.startTime,
+        title: r.raceTitle,
+        raceClass: r.raceClass,
+        going: r.going,
+        distance: r.displayDistance,
+        runners: r.numberOfRunners,
+        isHandicap: r.isHandicap,
+        sourceUrl: `${RACINGPOST_BASE}${r.raceUrl}`,
+        courseId: meetingId,
+        date,
+        raceId: r.raceId
+      }))
+      .sort((a, b) => a.time.localeCompare(b.time));
+
+    if (meetingRaces.length === 0) continue;
+
+    result.push({
+      course: m.name,
+      courseKey: m.courseKey,
+      going: m.goingDetails,
+      weather: m.weather,
+      coursePhotoUrl: coursePhotos[meetingId] || null,
+      races: meetingRaces
+    });
+  }
+
   return result;
 }
 
