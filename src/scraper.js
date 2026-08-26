@@ -169,42 +169,62 @@ export async function fetchRaceCard(sourceUrl) {
   };
 }
 
-// Fetches the /results/ page's embedded JSON and returns the raw
-// race object for one race — same __NEXT_DATA__ shape as the
-// racecard page (meetings.byDate[date].races.byRaceId), which
-// updates isResult -> true once a race finishes.
-//
-// Field names for the ACTUAL finishing positions are not yet
-// confirmed against live data — no race had finished at the time
-// this was written (all isResult: false). Once a race completes,
-// call /api/debug/inspect-race-result/:raceId to see the populated
-// shape and finish parseRaceResult() below accordingly.
-export async function fetchRaceResultRaw(raceId, date) {
-  const html = await fetchHtml(`${RACINGPOST_BASE}/results/`);
-  const nextData = extractNextData(html);
-  const byDate = findMeetingsByDate(nextData.props?.pageProps);
-  const race = byDate?.[date]?.races?.byRaceId?.[raceId];
-  return race || null;
+// Results live at a DATE-SCOPED url, not the default /results/
+// (which redirects to "today" per UK time and drops older dates
+// once the UK calendar day rolls over). Confirmed against a real
+// finished race: /results/2026-08-26/ contains a flat array with
+// race objects keyed by raceUid, each holding isResult/runners.
+async function fetchResultsPageData(date) {
+  const html = await fetchHtml(`${RACINGPOST_BASE}/results/${date}/`);
+  return extractNextData(html);
 }
 
-// Best-effort parser — field names are provisional (marked with
-// "GUESS") until verified against a real finished race. Returns
-// null (not a guess) if the shape doesn't match what we expect, so
-// callers never submit made-up data on-chain.
+// Finds a single race's result object by raceUid within the
+// results page's embedded JSON. The exact nesting path under
+// pageProps varies release to release (same issue as racecards),
+// so we search by shape (an object with a matching raceUid) rather
+// than a hardcoded path.
+function findRaceByUid(node, raceUid, depth = 0, seen = new Set()) {
+  if (!node || typeof node !== "object" || depth > 8) return null;
+  if (seen.has(node)) return null;
+  seen.add(node);
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (item && typeof item === "object" && String(item.raceUid) === String(raceUid)) {
+        return item;
+      }
+      const found = findRaceByUid(item, raceUid, depth + 1, seen);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  for (const key of Object.keys(node)) {
+    const found = findRaceByUid(node[key], raceUid, depth + 1, seen);
+    if (found) return found;
+  }
+  return null;
+}
+
+export async function fetchRaceResultRaw(raceId, date) {
+  const nextData = await fetchResultsPageData(date);
+  return findRaceByUid(nextData.props?.pageProps, raceId);
+}
+
+// Confirmed field shape from a real completed race (Kempton
+// 925907, 2026-08-26): raceObj.isResult === true, raceObj.runners
+// is an array of { position: "1st"/"2nd"/"3rd"/..., saddleCloth: "4" }.
 function parseRaceResult(raceObj) {
   if (!raceObj || raceObj.isResult !== true) return null;
-
-  // GUESS: results likely live in a `runners` array with a
-  // `position` field per horse, based on the "position" key we
-  // found in the page's embedded JSON schema.
   const runners = raceObj.runners;
   if (!Array.isArray(runners)) return null;
 
   const byPosition = {};
   for (const r of runners) {
-    if (r.position === 1 || r.position === 2 || r.position === 3) {
-      byPosition[r.position] = r.horseNumber ?? r.number ?? r.clothNumber;
-    }
+    if (r.position === "1st") byPosition[1] = parseInt(r.saddleCloth, 10);
+    if (r.position === "2nd") byPosition[2] = parseInt(r.saddleCloth, 10);
+    if (r.position === "3rd") byPosition[3] = parseInt(r.saddleCloth, 10);
   }
 
   if (!byPosition[1] || !byPosition[2] || !byPosition[3]) return null;
