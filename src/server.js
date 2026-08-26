@@ -153,6 +153,26 @@ app.get("/api/debug/inspect-receipt/:txid", async (req, res) => {
   }
 });
 
+app.get("/api/debug/test-submit-result/:raceId", async (req, res) => {
+  try {
+    const { submitRaceResult } = await import("./oracle.js");
+    const intentHash = await submitRaceResult(req.params.raceId, 4, 1, 2);
+    res.json({ success: true, intentHash });
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
+app.get("/api/debug/test-finalize/:raceId", async (req, res) => {
+  try {
+    const { submitFinalize } = await import("./oracle.js");
+    const intentHash = await submitFinalize(req.params.raceId);
+    res.json({ success: true, intentHash });
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 app.get("/api/debug/test-create-race", async (req, res) => {
   try {
     const { submitCreateRace } = await import("./oracle.js");
