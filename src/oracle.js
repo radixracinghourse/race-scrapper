@@ -109,6 +109,11 @@ async function signAndSubmit(manifestString) {
   const privateKey = getOraclePrivateKey();
   const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex());
 
+  const manifest = {
+    instructions: { kind: "String", value: manifestString },
+    blobs: []
+  };
+
   const transaction = await TransactionBuilder.new().then(builder =>
     builder
       .header({
@@ -120,8 +125,7 @@ async function signAndSubmit(manifestString) {
         notaryIsSignatory: true,
         tipPercentage: 0
       })
-      .manifest(manifestString)
-      .sign([])
+      .manifest(manifest)
       .notarize(async (hash) => privateKey.signToSignature(hash))
   );
 
