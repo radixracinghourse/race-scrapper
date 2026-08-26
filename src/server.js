@@ -42,13 +42,13 @@ cron.schedule("0 6 * * *", async () => {
 // Poll for results every 30s. In production this should only poll
 // races whose scheduled off-time has just passed, not everything.
 cron.schedule("*/30 * * * * *", async () => {
-  for (const race of todaysCard) {
-    if (race.resultSubmitted) continue;
-    const result = await fetchConfirmedResult(race.course, race.time);
-    if (result) {
-      console.log(`[cron] confirmed result for ${race.course} ${race.time}:`, result);
-      // TODO: submitManifest(buildSubmitResultManifest(race.id, result.first, result.second, result.third))
-      race.resultSubmitted = true;
+  for (const meeting of todaysCard) {
+    for (const race of meeting.races) {
+      if (race.resultSubmitted) continue;
+      // TODO: result-page selectors not built yet (only the meeting
+      // overview page selectors are done so far). Skipping for now
+      // instead of calling fetchConfirmedResult with the wrong args,
+      // which was spamming "Cannot navigate to invalid URL" every 30s.
     }
   }
 });
