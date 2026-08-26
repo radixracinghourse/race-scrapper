@@ -20,6 +20,22 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 
 // TEMPORARY debug route — manually trigger one create_race submission
 // without waiting for the 6am cron. Remove before production.
+app.get("/api/debug/inspect-key", async (req, res) => {
+  try {
+    const { PrivateKey } = await import("@radixdlt/radix-engine-toolkit");
+    const privateKey = new PrivateKey.Ed25519(process.env.ORACLE_PRIVATE_KEY);
+    const publicKey = privateKey.publicKey();
+    res.json({
+      publicKeyType: publicKey?.constructor?.name,
+      publicKeyKeys: Object.keys(publicKey || {}),
+      publicKeyJSON: JSON.parse(JSON.stringify(publicKey)),
+      hasKindProp: "kind" in (publicKey || {})
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 app.get("/api/debug/test-create-race", async (req, res) => {
   try {
     const { submitCreateRace } = await import("./oracle.js");
