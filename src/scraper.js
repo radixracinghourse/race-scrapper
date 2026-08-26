@@ -169,28 +169,53 @@ export async function fetchRaceCard(sourceUrl) {
   };
 }
 
-async function fetchResultFrom(sourceUrl) {
-  try {
-    const html = await fetchHtml(sourceUrl);
-    const $ = cheerio.load(html);
-    // NOTE: same as above — needs real result-page HTML to finish.
-    return null;
-  } catch (err) {
-    console.error(`[scraper] fetch failed for ${sourceUrl}:`, err.message);
-    return null;
-  }
+// Fetches the /results/ page's embedded JSON and returns the raw
+// race object for one race — same __NEXT_DATA__ shape as the
+// racecard page (meetings.byDate[date].races.byRaceId), which
+// updates isResult -> true once a race finishes.
+//
+// Field names for the ACTUAL finishing positions are not yet
+// confirmed against live data — no race had finished at the time
+// this was written (all isResult: false). Once a race completes,
+// call /api/debug/inspect-race-result/:raceId to see the populated
+// shape and finish parseRaceResult() below accordingly.
+export async function fetchRaceResultRaw(raceId, date) {
+  const html = await fetchHtml(`${RACINGPOST_BASE}/results/`);
+  const nextData = extractNextData(html);
+  const byDate = findMeetingsByDate(nextData.props?.pageProps);
+  const race = byDate?.[date]?.races?.byRaceId?.[raceId];
+  return race || null;
 }
 
-export async function fetchConfirmedResult(raceUrl, secondarySourceUrl) {
-  const [a, b] = await Promise.all([
-    fetchResultFrom(raceUrl),
-    fetchResultFrom(secondarySourceUrl)
-  ]);
-  if (!a || !b) return null;
-  const matches = a.first === b.first && a.second === b.second && a.third === b.third;
-  if (!matches) {
-    console.warn(`[scraper] MISMATCH:`, a, b);
-    return null;
+// Best-effort parser — field names are provisional (marked with
+// "GUESS") until verified against a real finished race. Returns
+// null (not a guess) if the shape doesn't match what we expect, so
+// callers never submit made-up data on-chain.
+function parseRaceResult(raceObj) {
+  if (!raceObj || raceObj.isResult !== true) return null;
+
+  // GUESS: results likely live in a `runners` array with a
+  // `position` field per horse, based on the "position" key we
+  // found in the page's embedded JSON schema.
+  const runners = raceObj.runners;
+  if (!Array.isArray(runners)) return null;
+
+  const byPosition = {};
+  for (const r of runners) {
+    if (r.position === 1 || r.position === 2 || r.position === 3) {
+      byPosition[r.position] = r.horseNumber ?? r.number ?? r.clothNumber;
+    }
   }
-  return a;
+
+  if (!byPosition[1] || !byPosition[2] || !byPosition[3]) return null;
+  return { first: byPosition[1], second: byPosition[2], third: byPosition[3] };
+}
+
+export async function fetchConfirmedResult(raceId, date) {
+  // NOTE: cross-checking against a second independent source
+  // (Timeform) is not built yet — this currently trusts Racing Post
+  // alone. Flagged as a known gap vs. the original "no single
+  // trusted source" design, to close before mainnet.
+  const raw = await fetchRaceResultRaw(raceId, date);
+  return parseRaceResult(raw);
 }

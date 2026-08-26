@@ -173,6 +173,17 @@ app.get("/api/debug/test-finalize/:raceId", async (req, res) => {
   }
 });
 
+app.get("/api/debug/inspect-race-result/:raceId", async (req, res) => {
+  try {
+    const { fetchRaceResultRaw } = await import("./scraper.js");
+    const date = new Date().toISOString().slice(0, 10);
+    const raw = await fetchRaceResultRaw(req.params.raceId, date);
+    res.json({ raceId: req.params.raceId, date, raw });
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 app.get("/api/debug/test-create-race", async (req, res) => {
   try {
     const { submitCreateRace } = await import("./oracle.js");
@@ -233,11 +244,41 @@ cron.schedule("0 6 * * *", async () => {
 cron.schedule("*/30 * * * * *", async () => {
   for (const meeting of todaysCard) {
     for (const race of meeting.races) {
-      if (race.resultSubmitted) continue;
-      // TODO: result-page selectors not built yet (only the meeting
-      // overview page selectors are done so far). Skipping for now
-      // instead of calling fetchConfirmedResult with the wrong args,
-      // which was spamming "Cannot navigate to invalid URL" every 30s.
+      if (!race.onChainRaceId || race.resultSubmitted) continue;
+
+      try {
+        const result = await fetchConfirmedResult(race.raceId, race.date);
+        if (!result) continue; // not finished yet, or parser didn't match — try again next poll
+
+        console.log(`[cron] result found for ${meeting.course} ${race.time}:`, result);
+        await submitRaceResult(race.onChainRaceId, result.first, result.second, result.third);
+        race.resultSubmitted = true;
+        race.resultSubmittedAt = Date.now();
+        console.log(`[cron] submitted result for on-chain race ${race.onChainRaceId}`);
+      } catch (err) {
+        console.error(`[cron] failed processing result for ${meeting.course} ${race.time}:`, err.message);
+      }
+    }
+  }
+});
+
+// Separate pass: finalize races whose dispute window has elapsed.
+// Runs less often than result-polling since it's not time-sensitive
+// the same way (a few minutes' delay before claims open is fine).
+cron.schedule("*/2 * * * *", async () => {
+  const DISPUTE_WINDOW_MS = 10 * 60 * 1000;
+  for (const meeting of todaysCard) {
+    for (const race of meeting.races) {
+      if (!race.resultSubmitted || race.finalized) continue;
+      if (Date.now() - race.resultSubmittedAt < DISPUTE_WINDOW_MS) continue;
+
+      try {
+        await submitFinalize(race.onChainRaceId);
+        race.finalized = true;
+        console.log(`[cron] finalized on-chain race ${race.onChainRaceId}`);
+      } catch (err) {
+        console.error(`[cron] failed finalizing race ${race.onChainRaceId}:`, err.message);
+      }
     }
   }
 });
