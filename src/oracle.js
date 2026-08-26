@@ -10,6 +10,7 @@
 import 'dotenv/config';
 import {
   PrivateKey,
+  PublicKey,
   TransactionBuilder,
   NetworkId,
   RadixEngineToolkit
@@ -106,6 +107,7 @@ CALL_METHOD
 async function signAndSubmit(manifestString) {
   const currentEpoch = await gateway.status.getCurrent().then(s => s.ledger_state.epoch);
   const privateKey = getOraclePrivateKey();
+  const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex);
 
   const transaction = await TransactionBuilder.new().then(builder =>
     builder
@@ -114,7 +116,7 @@ async function signAndSubmit(manifestString) {
         startEpochInclusive: currentEpoch,
         endEpochExclusive: currentEpoch + 10,
         nonce: Math.floor(Math.random() * 0xffffffff),
-        notaryPublicKey: privateKey.publicKey(),
+        notaryPublicKey: notaryPublicKey,
         notaryIsSignatory: true,
         tipPercentage: 0
       })
