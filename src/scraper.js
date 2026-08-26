@@ -4,20 +4,39 @@
 // reskins its CSS often, but /racecards/{id}/{slug}/{date}/{raceId}
 // and rp-assets.com/course-photos/{code}.jpg have stayed stable.
 
-import axios from "axios";
+import puppeteer from "puppeteer";
 import * as cheerio from "cheerio";
 
 const RACINGPOST_BASE = "https://www.racingpost.com";
-const HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-  "Accept-Language": "en-GB,en;q=0.9",
-  "Accept-Encoding": "gzip, deflate, br",
-  "Referer": "https://www.google.com/",
-  "Sec-Fetch-Mode": "navigate",
-  "Sec-Fetch-Site": "cross-site",
-  "Connection": "keep-alive"
-};
+
+// Racing Post blocks plain HTTP clients (Fastly bot-management,
+// confirmed via x-access-decision: block header) — so we drive a
+// real headless Chromium instead of axios. This is heavier per
+// request, so callers should cache results, not fetch on every hit.
+let browserPromise = null;
+function getBrowser() {
+  if (!browserPromise) {
+    browserPromise = puppeteer.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"]
+    });
+  }
+  return browserPromise;
+}
+
+async function fetchHtml(url) {
+  const browser = await getBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setUserAgent(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    );
+    await page.goto(url, { waitUntil: "networkidle2", timeout: 20000 });
+    return await page.content();
+  } finally {
+    await page.close();
+  }
+}
 
 // Racing Post serves course photos through a Next.js image proxy,
 // e.g. /_next/image/?url=https%3A%2F%2Fwww.rp-assets.com%2Fcourse-photos%2FGB-16-f.jpg&w=256&q=75
@@ -33,8 +52,8 @@ function extractRealImageUrl(proxiedSrc) {
 }
 
 export async function fetchTodaysCard() {
-  const res = await axios.get(`${RACINGPOST_BASE}/racecards/`, { headers: HEADERS, timeout: 10000 });
-  const $ = cheerio.load(res.data);
+  const html = await fetchHtml(`${RACINGPOST_BASE}/racecards/`);
+  const $ = cheerio.load(html);
 
   const meetings = [];
 
@@ -85,8 +104,8 @@ export async function fetchTodaysCard() {
 // (only when a race is about to open for betting), not for every
 // race on every poll, to keep request volume reasonable.
 export async function fetchRaceCard(sourceUrl) {
-  const res = await axios.get(sourceUrl, { headers: HEADERS, timeout: 10000 });
-  const $ = cheerio.load(res.data);
+  const html = await fetchHtml(sourceUrl);
+  const $ = cheerio.load(html);
 
   // NOTE: horse-level selectors (name/jockey/trainer/number/photo)
   // need to be filled in against the real race-detail page HTML —
@@ -100,8 +119,8 @@ export async function fetchRaceCard(sourceUrl) {
 
 async function fetchResultFrom(sourceUrl) {
   try {
-    const res = await axios.get(sourceUrl, { headers: HEADERS, timeout: 8000 });
-    const $ = cheerio.load(res.data);
+    const html = await fetchHtml(sourceUrl);
+    const $ = cheerio.load(html);
     // NOTE: same as above — needs real result-page HTML to finish.
     return null;
   } catch (err) {
