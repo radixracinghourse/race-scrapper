@@ -18,6 +18,19 @@ app.get("/api/races/today", (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// TEMPORARY debug route — manually trigger one create_race submission
+// without waiting for the 6am cron. Remove before production.
+app.get("/api/debug/test-create-race", async (req, res) => {
+  try {
+    const { submitCreateRace } = await import("./oracle.js");
+    const closeTimeUnix = Math.floor(Date.now() / 1000) + 3600; // 1 hour from now
+    const raceId = await submitCreateRace([1, 2, 3, 4], closeTimeUnix);
+    res.json({ success: true, raceId });
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 // TEMPORARY debug route — dumps raw HTML so we can see the real
 // selectors to target. Remove before going to production.
 app.get("/api/debug/raw-html", async (req, res) => {
