@@ -2,7 +2,7 @@ import express from "express";
 import cron from "node-cron";
 import 'dotenv/config';
 import { fetchTodaysCard, fetchConfirmedResult } from "./scraper.js";
-import { buildCreateRaceManifest, buildSubmitResultManifest, buildFinalizeManifest, submitManifest } from "./oracle.js";
+import { submitCreateRace, submitRaceResult, submitFinalize, waitForCommit } from "./oracle.js";
 
 const app = express();
 app.use(express.json());
@@ -35,8 +35,31 @@ app.get("/api/debug/raw-html", async (req, res) => {
 cron.schedule("0 6 * * *", async () => {
   console.log("[cron] fetching today's card");
   todaysCard = await fetchTodaysCard();
-  // TODO: for each race, call create_race() via oracle.js and store
-  // the returned race_id back onto the race object in todaysCard.
+
+  for (const meeting of todaysCard) {
+    for (const race of meeting.races) {
+      try {
+        // close_time = race off-time minus a small buffer, so betting
+        // locks slightly before the horses actually go.
+        const [hh, mm] = race.time.split(":").map(Number);
+        const raceDate = new Date(`${race.date}T00:00:00Z`);
+        raceDate.setUTCHours(hh, mm, 0, 0);
+        const closeTimeUnix = Math.floor(raceDate.getTime() / 1000) - 60;
+
+        // Horse numbers 1..N based on runner count. If Racing Post's
+        // declared runner list has gaps/withdrawals, this will need
+        // the real declared numbers instead — flagging as a known
+        // simplification for now.
+        const horseNumbers = Array.from({ length: race.runners }, (_, i) => i + 1);
+
+        const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
+        race.onChainRaceId = raceId;
+        console.log(`[cron] created race ${raceId} for ${meeting.course} ${race.time}`);
+      } catch (err) {
+        console.error(`[cron] failed to create race for ${meeting.course} ${race.time}:`, err.message);
+      }
+    }
+  }
 });
 
 // Poll for results every 30s. In production this should only poll
