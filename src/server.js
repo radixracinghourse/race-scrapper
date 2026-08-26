@@ -86,10 +86,17 @@ app.get("/api/debug/step-by-step", async (req, res) => {
     const notarized = await builder.notarize(async (hash) => privateKey.signToSignature(hash));
     steps.push({
       step: "notarize() done",
-      resultType: notarized?.constructor?.name,
-      resultKeys: Object.keys(notarized || {}),
-      resultProto: Object.getOwnPropertyNames(Object.getPrototypeOf(notarized || {}))
+      notarySignature: JSON.parse(JSON.stringify(notarized.notarySignature)),
+      signedIntentKeys: Object.keys(notarized.signedIntent || {})
     });
+
+    const { RadixEngineToolkit } = await import("@radixdlt/radix-engine-toolkit");
+    try {
+      const compiled = await RadixEngineToolkit.NotarizedTransaction.compile(notarized);
+      steps.push({ step: "compile() succeeded", byteLength: compiled.length });
+    } catch (compileErr) {
+      steps.push({ step: "compile() FAILED", error: compileErr.message });
+    }
 
     res.json({ success: true, steps });
   } catch (err) {
