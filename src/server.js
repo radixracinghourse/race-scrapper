@@ -68,7 +68,11 @@ app.get("/api/debug/step-by-step", async (req, res) => {
     };
     steps.push({ step: "header built", value: JSON.parse(JSON.stringify(header)) });
 
-    const manifest = `CALL_METHOD Address("${process.env.ORACLE_ACCOUNT}") "lock_fee" Decimal("10");`;
+    const manifestString = `CALL_METHOD Address("${process.env.ORACLE_ACCOUNT}") "lock_fee" Decimal("10");`;
+    const manifest = {
+      instructions: { kind: "String", value: manifestString },
+      blobs: []
+    };
 
     let builder = await TransactionBuilder.new();
     steps.push({ step: "builder created", ok: true });
