@@ -36,6 +36,61 @@ app.get("/api/debug/inspect-key", async (req, res) => {
   }
 });
 
+app.get("/api/debug/step-by-step", async (req, res) => {
+  const steps = [];
+  try {
+    const { PrivateKey, PublicKey, TransactionBuilder, NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "debug",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const epoch = await gateway.status.getCurrent().then(s => s.ledger_state.epoch);
+    steps.push({ step: "epoch", value: epoch });
+
+    const privateKey = new PrivateKey.Ed25519(process.env.ORACLE_PRIVATE_KEY);
+    steps.push({ step: "privateKey", ok: true });
+
+    const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex());
+    steps.push({ step: "notaryPublicKey", value: JSON.parse(JSON.stringify(notaryPublicKey)) });
+
+    const header = {
+      networkId: NetworkId.Stokenet,
+      startEpochInclusive: epoch,
+      endEpochExclusive: epoch + 10,
+      nonce: Math.floor(Math.random() * 0xffffffff),
+      notaryPublicKey: notaryPublicKey,
+      notaryIsSignatory: true,
+      tipPercentage: 0
+    };
+    steps.push({ step: "header built", value: JSON.parse(JSON.stringify(header)) });
+
+    const manifest = `CALL_METHOD Address("${process.env.ORACLE_ACCOUNT}") "lock_fee" Decimal("10");`;
+
+    let builder = await TransactionBuilder.new();
+    steps.push({ step: "builder created", ok: true });
+
+    builder = builder.header(header);
+    steps.push({ step: "header() applied", ok: true });
+
+    builder = builder.manifest(manifest);
+    steps.push({ step: "manifest() applied", ok: true });
+
+    builder = builder.sign([]);
+    steps.push({ step: "sign([]) applied", ok: true });
+
+    const notarized = await builder.notarize(async (hash) => privateKey.signToSignature(hash));
+    steps.push({ step: "notarize() done", ok: true });
+
+    res.json({ success: true, steps });
+  } catch (err) {
+    res.status(500).json({ error: err.message, failedAtStep: steps.length, steps });
+  }
+});
+
 app.get("/api/debug/test-create-race", async (req, res) => {
   try {
     const { submitCreateRace } = await import("./oracle.js");
