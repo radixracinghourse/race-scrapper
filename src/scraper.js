@@ -55,53 +55,106 @@ function extractRealImageUrl(proxiedSrc) {
   }
 }
 
-export async function fetchTodaysCard() {
+function slugify(name) {
+  return name
+    .replace(/\([^)]*\)/g, "")           // drop "(AW)", "(IRE)" etc
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function todayDateString() {
+  const d = new Date();
+  return d.toISOString().slice(0, 10); // YYYY-MM-DD
+}
+
+// Step 1: list every meeting today (course name, photo, id) from the
+// overview page — race-level times are NOT reliably present here
+// because only the first meeting is auto-expanded.
+async function listTodaysMeetings() {
   const html = await fetchHtml(`${RACINGPOST_BASE}/racecards/`);
   const $ = cheerio.load(html);
 
   const meetings = [];
+  $("[data-testid^='Container__MeetingHeader__']").each((_, el) => {
+    const testId = $(el).attr("data-testid") || "";
+    const courseId = testId.replace("Container__MeetingHeader__", "");
+    const nameEl = $(el).find("[data-testid='Text__MeetingTitle']");
+    const courseName = nameEl.text().trim();
+    if (!courseId || !courseName) return;
 
-  // Each meeting block contains a course photo <img> and one or more
-  // race links matching /racecards/{id}/{slug}/{date}/{raceId}
-  $("img[src*='course-photos']").each((_, imgEl) => {
-    const img = $(imgEl);
-    const courseName = img.attr("alt")?.replace(" racecourse", "").trim();
-    if (!courseName) return;
+    const img = $(el).find("img[src*='course-photos']").first();
+    const coursePhotoUrl = img.length ? extractRealImageUrl(img.attr("src")) : null;
 
-    const coursePhotoUrl = extractRealImageUrl(img.attr("src"));
-
-    // Walk up to the nearest ancestor that also contains this
-    // meeting's race links, then collect them.
-    const container = img.closest("div, section, li");
-    const raceLinks = container.find("a[href*='/racecards/']").filter((_, a) => {
-      const href = $(a).attr("href") || "";
-      return /\/racecards\/\d+\/[^/]+\/\d{4}-\d{2}-\d{2}\/\d+/.test(href);
+    meetings.push({
+      courseId,
+      course: courseName,
+      slug: slugify(courseName),
+      coursePhotoUrl
     });
+  });
+  return meetings;
+}
 
-    const races = [];
-    raceLinks.each((_, a) => {
-      const href = $(a).attr("href");
-      const text = $(a).text().trim();
-      const timeMatch = text.match(/^(\d{2}:\d{2})/);
-      const idMatch = href.match(/\/racecards\/(\d+)\/([^/]+)\/(\d{4}-\d{2}-\d{2})\/(\d+)/);
-      if (!timeMatch || !idMatch) return;
+// Step 2: visit each meeting's own page to get individual race times
+// + links, which ARE reliably present there (not gated behind an
+// expand click).
+async function fetchMeetingRaces(meeting, date) {
+  const meetingUrl = `${RACINGPOST_BASE}/racecards/${meeting.courseId}/${meeting.slug}/${date}/`;
+  const html = await fetchHtml(meetingUrl);
+  const $ = cheerio.load(html);
 
-      races.push({
-        time: timeMatch[1],
-        title: text.replace(timeMatch[1], "").trim(),
-        sourceUrl: `${RACINGPOST_BASE}${href}`,
-        courseId: idMatch[1],
-        date: idMatch[3],
-        raceId: idMatch[4]
-      });
+  const races = [];
+  $("a[href*='/racecards/']").each((_, a) => {
+    const href = $(a).attr("href") || "";
+    const idMatch = href.match(/\/racecards\/(\d+)\/([^/]+)\/(\d{4}-\d{2}-\d{2})\/(\d+)/);
+    if (!idMatch) return;
+
+    const text = $(a).text().trim();
+    const timeMatch = text.match(/^(\d{2}:\d{2})/);
+    if (!timeMatch) return;
+
+    races.push({
+      time: timeMatch[1],
+      title: text.replace(timeMatch[1], "").trim(),
+      sourceUrl: `${RACINGPOST_BASE}${href}`,
+      courseId: idMatch[1],
+      date: idMatch[3],
+      raceId: idMatch[4]
     });
-
-    if (races.length > 0) {
-      meetings.push({ course: courseName, coursePhotoUrl, races });
-    }
   });
 
-  return meetings;
+  // de-dupe (the page structure can repeat the same link in mobile
+  // + desktop variants of the same component)
+  const seen = new Set();
+  return races.filter(r => {
+    if (seen.has(r.raceId)) return false;
+    seen.add(r.raceId);
+    return true;
+  });
+}
+
+export async function fetchTodaysCard() {
+  const date = todayDateString();
+  const meetings = await listTodaysMeetings();
+
+  const result = [];
+  for (const meeting of meetings) {
+    try {
+      const races = await fetchMeetingRaces(meeting, date);
+      if (races.length > 0) {
+        result.push({
+          course: meeting.course,
+          coursePhotoUrl: meeting.coursePhotoUrl,
+          races
+        });
+      }
+    } catch (err) {
+      console.error(`[scraper] failed fetching races for ${meeting.course}:`, err.message);
+    }
+  }
+  return result;
 }
 
 // Fetches full runner list for a single race — call this lazily
