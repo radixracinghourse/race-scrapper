@@ -119,7 +119,7 @@ async function signAndSubmit(manifestString) {
         tipPercentage: 0
       })
       .manifest(manifestString)
-      .notarize(privateKey)
+      .notarize(async (hash) => privateKey.signToSignature(hash))
   );
 
   const compiled = await RadixEngineToolkit.NotarizedTransaction.compile(transaction);
