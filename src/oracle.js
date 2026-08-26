@@ -138,6 +138,12 @@ async function signAndSubmit(manifestString) {
 
   const intentHash = await RadixEngineToolkit.NotarizedTransaction.intentHash(transaction);
   console.log("[oracle] submitted, intent hash:", intentHash.id, submitResult);
+
+  const status = await waitForCommit(intentHash.id);
+  if (status.status !== "CommittedSuccess") {
+    throw new Error(`Transaction ${intentHash.id} committed with status ${status.status}`);
+  }
+
   return intentHash.id;
 }
 
