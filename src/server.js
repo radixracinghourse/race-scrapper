@@ -3,6 +3,7 @@ import cron from "node-cron";
 import 'dotenv/config';
 import { fetchTodaysCard, fetchConfirmedResult } from "./scraper.js";
 import { submitCreateRace, submitRaceResult, submitFinalize, waitForCommit } from "./oracle.js";
+import { saveState, loadState } from "./persistence.js";
 
 const app = express();
 app.use(express.json());
@@ -60,6 +61,7 @@ cron.schedule("0 6 * * *", async () => {
       }
     }
   }
+  saveState(todaysCard);
 });
 
 // Poll for results every 30s. In production this should only poll
@@ -78,6 +80,7 @@ cron.schedule("*/30 * * * * *", async () => {
         race.resultSubmitted = true;
         race.resultSubmittedAt = Date.now();
         console.log(`[cron] submitted result for on-chain race ${race.onChainRaceId}`);
+        saveState(todaysCard);
       } catch (err) {
         console.error(`[cron] failed processing result for ${meeting.course} ${race.time}:`, err.message);
       }
@@ -99,6 +102,7 @@ cron.schedule("*/2 * * * *", async () => {
         await submitFinalize(race.onChainRaceId);
         race.finalized = true;
         console.log(`[cron] finalized on-chain race ${race.onChainRaceId}`);
+        saveState(todaysCard);
       } catch (err) {
         console.error(`[cron] failed finalizing race ${race.onChainRaceId}:`, err.message);
       }
@@ -109,17 +113,20 @@ cron.schedule("*/2 * * * *", async () => {
 // Fetch once immediately on boot, don't wait for the 6am cron —
 // otherwise the API stays empty until the next scheduled run.
 (async () => {
+  const resumed = loadState();
+  if (resumed) {
+    todaysCard = resumed;
+    console.log(`[startup] resumed ${todaysCard.length} meetings from saved state`);
+    return;
+  }
+
   console.log("[startup] fetching today's card");
   try {
     todaysCard = await fetchTodaysCard();
     console.log(`[startup] loaded ${todaysCard.length} meetings`);
+    saveState(todaysCard);
   } catch (err) {
     console.error("[startup] fetchTodaysCard failed:", err.message);
-    if (err.response) {
-      console.error("[startup] response status:", err.response.status);
-      console.error("[startup] response headers:", JSON.stringify(err.response.headers));
-      console.error("[startup] response body (first 500 chars):", String(err.response.data).slice(0, 500));
-    }
   }
 })();
 
