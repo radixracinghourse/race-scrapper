@@ -18,6 +18,18 @@ app.get("/api/races/today", (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// TEMPORARY debug route — dumps raw HTML so we can see the real
+// selectors to target. Remove before going to production.
+app.get("/api/debug/raw-html", async (req, res) => {
+  try {
+    const { fetchRawHtml } = await import("./scraper.js");
+    const html = await fetchRawHtml("https://www.racingpost.com/racecards/");
+    res.type("text/plain").send(html);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Pull the racecard once a day, early morning.
 cron.schedule("0 6 * * *", async () => {
   console.log("[cron] fetching today's card");

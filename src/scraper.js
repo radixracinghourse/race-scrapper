@@ -24,6 +24,10 @@ function getBrowser() {
   return browserPromise;
 }
 
+export async function fetchRawHtml(url) {
+  return fetchHtml(url);
+}
+
 async function fetchHtml(url) {
   const browser = await getBrowser();
   const page = await browser.newPage();
