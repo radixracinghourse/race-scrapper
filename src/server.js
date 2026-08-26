@@ -83,9 +83,6 @@ app.get("/api/debug/step-by-step", async (req, res) => {
     builder = builder.manifest(manifest);
     steps.push({ step: "manifest() applied", ok: true });
 
-    builder = builder.sign([]);
-    steps.push({ step: "sign([]) applied", ok: true });
-
     const notarized = await builder.notarize(async (hash) => privateKey.signToSignature(hash));
     steps.push({ step: "notarize() done", ok: true });
 
