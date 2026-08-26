@@ -83,10 +83,19 @@ app.get("/api/debug/step-by-step", async (req, res) => {
     builder = builder.manifest(manifest);
     steps.push({ step: "manifest() applied", ok: true });
 
+    const testSig = privateKey.signToSignature(new Uint8Array(32));
+    steps.push({
+      step: "signToSignature test",
+      keys: Object.keys(testSig || {}),
+      proto: Object.getOwnPropertyNames(Object.getPrototypeOf(testSig || {})),
+      raw: JSON.parse(JSON.stringify(testSig))
+    });
+
     const notarized = await builder.notarize(async (hash) => privateKey.signToSignature(hash));
     steps.push({
       step: "notarize() done",
-      notarySignature: JSON.parse(JSON.stringify(notarized.notarySignature)),
+      notarySignatureKeys: Object.keys(notarized.notarySignature || {}),
+      notarySignatureProto: Object.getOwnPropertyNames(Object.getPrototypeOf(notarized.notarySignature || {})),
       signedIntentKeys: Object.keys(notarized.signedIntent || {})
     });
 
