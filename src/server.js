@@ -133,6 +133,26 @@ app.get("/api/debug/inspect-receipt/:txid", async (req, res) => {
   }
 });
 
+app.get("/api/debug/inspect-receipt/:txid", async (req, res) => {
+  try {
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "debug",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const details = await gateway.transaction.getCommittedDetails(req.params.txid, {
+      optIns: { receiptOutput: true }
+    });
+
+    res.json(details);
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 app.get("/api/debug/test-create-race", async (req, res) => {
   try {
     const { submitCreateRace } = await import("./oracle.js");
