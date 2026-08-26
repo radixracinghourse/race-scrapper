@@ -148,20 +148,34 @@ export async function submitCreateRace(horseNumbers, closeTimeUnix) {
   return getCreateRaceIdFromReceipt(intentHash);
 }
 
-// create_race() returns a u64 race_id — read it back from the
-// committed transaction's receipt output instead of guessing.
+// SBOR-encodes a u64 as: 0x5c (prefix) + 0x0a (U64 type code) +
+// 8 little-endian bytes. Confirmed against a real committed
+// create_race receipt rather than guessed from docs.
+function decodeSborU64Hex(hex) {
+  if (!hex || !hex.startsWith("5c0a")) {
+    throw new Error(`Expected SBOR U64 hex (5c0a...), got: ${hex}`);
+  }
+  const bytesHex = hex.slice(4); // strip "5c0a"
+  const bytes = Buffer.from(bytesHex, "hex");
+  return bytes.readBigUInt64LE(0);
+}
+
+// create_race() returns a u64 race_id as the 3rd instruction's return
+// value (index 2: lock_fee=0, create_proof_of_amount=1, create_race=2,
+// deposit_batch=3) — output order always matches manifest instruction
+// order, so this index is stable as long as the manifest shape here
+// matches buildCreateRaceManifestString() above.
 async function getCreateRaceIdFromReceipt(intentHash) {
   const details = await gateway.transaction.getCommittedDetails(intentHash, {
     optIns: { receiptOutput: true }
   });
 
-  const returnValue = details?.transaction?.receipt?.output?.[0]?.programmatic_json;
-  if (!returnValue || returnValue.kind !== "U64") {
-    throw new Error(
-      `Could not parse race_id from receipt for ${intentHash} — got: ${JSON.stringify(returnValue)}`
-    );
+  const output = details?.transaction?.receipt?.output;
+  const raceIdHex = output?.[2]?.hex;
+  if (!raceIdHex) {
+    throw new Error(`Could not find create_race output in receipt for ${intentHash}`);
   }
-  return returnValue.value;
+  return decodeSborU64Hex(raceIdHex).toString();
 }
 
 export async function submitRaceResult(raceId, first, second, third) {
