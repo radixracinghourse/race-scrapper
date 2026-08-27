@@ -47,6 +47,26 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// TEMPORARY — inspect component entity details to find the internal
+// KeyValueStore address backing the `races` field, so we can query
+// pool state directly. Remove after use.
+app.get("/api/debug/inspect-component", async (req, res) => {
+  try {
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "debug",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const details = await gateway.state.getEntityDetailsVaultAggregated(process.env.RACE_MARKET_COMPONENT);
+    res.json(details);
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 // TEMPORARY — inspect raw HTML of a specific race page to build
 // fetchRaceCard(). Remove after use.
 
