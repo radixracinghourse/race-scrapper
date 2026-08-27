@@ -157,16 +157,43 @@ export async function fetchTodaysCard() {
 // race on every poll, to keep request volume reasonable.
 export async function fetchRaceCard(sourceUrl) {
   const html = await fetchHtml(sourceUrl);
-  const $ = cheerio.load(html);
+  const nextData = extractNextData(html);
+  const raceObj = findRaceObjectInPageProps(nextData.props?.pageProps);
 
-  // NOTE: horse-level selectors (name/jockey/trainer/number/photo)
-  // need to be filled in against the real race-detail page HTML —
-  // we've only confirmed the meetings-list page structure so far.
-  // Flagging clearly rather than guessing at unverified selectors.
-  return {
-    horses: [],
-    _todo: "inspect a real race URL's HTML to fill in horse-level selectors"
-  };
+  if (!raceObj || !Array.isArray(raceObj.runners)) {
+    return { horses: [] };
+  }
+
+  const horses = raceObj.runners
+    .filter(r => !r.nonRunner)
+    .map(r => ({
+      number: r.startNumber,
+      name: r.horseName,
+      jockey: r.jockeyName,
+      trainer: r.trainerName,
+      draw: r.draw,
+      silkImageUrl: r.silkImage || null,
+      forecastOdds: r.forecastOddsValue ?? null
+    }))
+    .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+
+  return { horses };
+}
+
+function findRaceObjectInPageProps(node, depth = 0, seen = new Set()) {
+  if (!node || typeof node !== "object" || depth > 8) return null;
+  if (seen.has(node)) return null;
+  seen.add(node);
+
+  if (Array.isArray(node.runners) && node.runners[0]?.horseName) {
+    return node;
+  }
+
+  for (const key of Object.keys(node)) {
+    const found = findRaceObjectInPageProps(node[key], depth + 1, seen);
+    if (found) return found;
+  }
+  return null;
 }
 
 // Results live at a DATE-SCOPED url, not the default /results/

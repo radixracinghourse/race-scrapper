@@ -23,6 +23,16 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 
 // TEMPORARY — inspect raw HTML of a specific race page to build
 // fetchRaceCard(). Remove after use.
+app.get("/api/debug/test-race-card", async (req, res) => {
+  try {
+    const { fetchRaceCard } = await import("./scraper.js");
+    const result = await fetchRaceCard(req.query.url);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 app.get("/api/debug/raw-race-html", async (req, res) => {
   try {
     const { fetchRawHtml } = await import("./scraper.js");
