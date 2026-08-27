@@ -1,4 +1,5 @@
 import express from "express";
+import cors from "cors";
 import cron from "node-cron";
 import 'dotenv/config';
 import { fetchTodaysCard, fetchConfirmedResult } from "./scraper.js";
@@ -6,6 +7,7 @@ import { submitCreateRace, submitRaceResult, submitFinalize, waitForCommit } fro
 import { saveState, loadState } from "./persistence.js";
 
 const app = express();
+app.use(cors());
 app.use(express.json());
 
 // In-memory cache the frontend reads from — avoids hitting the
