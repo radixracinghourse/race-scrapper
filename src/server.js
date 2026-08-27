@@ -21,6 +21,19 @@ app.get("/api/races/today", (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// TEMPORARY — inspect raw HTML of a specific race page to build
+// fetchRaceCard(). Remove after use.
+app.get("/api/debug/raw-race-html", async (req, res) => {
+  try {
+    const { fetchRawHtml } = await import("./scraper.js");
+    const target = req.query.url;
+    const html = await fetchRawHtml(target);
+    res.type("text/plain").send(html);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // TEMPORARY debug route — manually trigger one create_race submission
 // without waiting for the 6am cron. Remove before production.
 
