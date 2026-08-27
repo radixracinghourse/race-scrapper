@@ -50,6 +50,37 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 // TEMPORARY — inspect component entity details to find the internal
 // KeyValueStore address backing the `races` field, so we can query
 // pool state directly. Remove after use.
+app.get("/api/debug/inspect-race-state/:raceId", async (req, res) => {
+  try {
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "debug",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const kvStoreAddress = "internal_keyvaluestore_tdx_2_1kphad3hp6n5v07n6esjywwsaqwntdsxwa8pq45lerww9f8vf9uzex6";
+
+    // u64 key, SBOR-encoded the same way we decoded output earlier: 5c 0a <8 bytes LE>
+    const raceId = BigInt(req.params.raceId);
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64LE(raceId);
+    const keyHex = "5c0a" + buf.toString("hex");
+
+    const result = await gateway.state.innerClient.keyValueStoreData({
+      stateKeyValueStoreDataRequest: {
+        key_value_store_address: kvStoreAddress,
+        keys: [{ key_hex: keyHex }]
+      }
+    });
+
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 app.get("/api/debug/inspect-component", async (req, res) => {
   try {
     const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
