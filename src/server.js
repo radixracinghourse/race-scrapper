@@ -35,6 +35,83 @@ function sborU64KeyHex(id) {
   return "5c0a" + buf.toString("hex");
 }
 
+// Lazily creates the on-chain race the first time anyone asks for
+// its pool, instead of only relying on the 6am cron. Makes this
+// resilient to the server restarting mid-day (state persistence via
+// Railway Volume isn\'t set up yet) — worst case, a redeploy just
+// creates a fresh on-chain race, which is fine for testnet.
+async function ensureOnChainRace(scrapedRaceId) {
+  let match = null;
+  for (const meeting of todaysCard) {
+    const found = meeting.races.find(r => r.raceId === scrapedRaceId);
+    if (found) { match = found; break; }
+  }
+  if (!match) return null;
+  if (match.onChainRaceId) return match;
+
+  const [hh, mm] = match.time.split(":").map(Number);
+  const raceDate = new Date(`${match.date}T00:00:00Z`);
+  raceDate.setUTCHours(hh, mm, 0, 0);
+  const closeTimeUnix = Math.floor(raceDate.getTime() / 1000) - 60;
+  const horseNumbers = Array.from({ length: match.runners }, (_, i) => i + 1);
+
+  const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
+  match.onChainRaceId = raceId;
+  saveState(todaysCard);
+  console.log(`[lazy] created on-chain race ${raceId} for ${match.raceId} on demand`);
+  return match;
+}
+
+app.get("/api/races/:raceId/pool", async (req, res) => {
+  try {
+    const match = await ensureOnChainRace(req.params.raceId);
+    if (!match) return res.status(404).json({ error: "Race not found in today\'s card" });
+
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "race-scraper",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const result = await gateway.state.innerClient.keyValueStoreData({
+      stateKeyValueStoreDataRequest: {
+        key_value_store_address: KV_STORE_ADDRESS,
+        keys: [{ key_hex: sborU64KeyHex(match.onChainRaceId) }]
+      }
+    });
+
+    const entry = result.entries?.[0];
+    if (!entry) return res.status(404).json({ error: "Race not found on-chain yet, try again shortly" });
+
+    const fields = entry.value.programmatic_json.fields;
+    const get = (name) => fields.find(f => f.field_name === name);
+
+    const horseStakes = {};
+    for (const e of get("horse_stakes").entries) {
+      horseStakes[e.key.value] = e.value.value;
+    }
+
+    const statusField = get("status");
+    const resultField = get("result");
+    const result_ = resultField.variant_name === "Some"
+      ? resultField.fields[0].fields.map(f => f.value)
+      : null;
+
+    res.json({
+      onChainRaceId: match.onChainRaceId,
+      totalPool: get("total_pool").value,
+      finalizedPool: get("finalized_pool").value,
+      horseStakes,
+      status: statusField.variant_name,
+      result: result_ ? { first: result_[0], second: result_[1], third: result_[2] } : null
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/api/onchain/race/:onChainRaceId/pool", async (req, res) => {
   try {
     const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
