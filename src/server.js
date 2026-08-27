@@ -23,6 +23,64 @@ app.get("/api/races/today", (req, res) => {
 // for every race at 6am (too many requests), only when the frontend
 // actually opens that race's card.
 const raceCardCache = new Map();
+// Reads live on-chain pool state for a race — total pool, stake
+// per horse, status, and (once finalized) the result. This IS the
+// source of truth for yield, not the scraped forecastOdds (which is
+// just informational context from Racing Post).
+const KV_STORE_ADDRESS = "internal_keyvaluestore_tdx_2_1kphad3hp6n5v07n6esjywwsaqwntdsxwa8pq45lerww9f8vf9uzex6";
+
+function sborU64KeyHex(id) {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64LE(BigInt(id));
+  return "5c0a" + buf.toString("hex");
+}
+
+app.get("/api/onchain/race/:onChainRaceId/pool", async (req, res) => {
+  try {
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "race-scraper",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const result = await gateway.state.innerClient.keyValueStoreData({
+      stateKeyValueStoreDataRequest: {
+        key_value_store_address: KV_STORE_ADDRESS,
+        keys: [{ key_hex: sborU64KeyHex(req.params.onChainRaceId) }]
+      }
+    });
+
+    const entry = result.entries?.[0];
+    if (!entry) return res.status(404).json({ error: "Race not found on-chain" });
+
+    const fields = entry.value.programmatic_json.fields;
+    const get = (name) => fields.find(f => f.field_name === name);
+
+    const horseStakes = {};
+    for (const e of get("horse_stakes").entries) {
+      horseStakes[e.key.value] = e.value.value;
+    }
+
+    const statusField = get("status");
+    const resultField = get("result");
+    const result_ = resultField.variant_name === "Some"
+      ? resultField.fields[0].fields.map(f => f.value)
+      : null;
+
+    res.json({
+      totalPool: get("total_pool").value,
+      finalizedPool: get("finalized_pool").value,
+      horseStakes,
+      status: statusField.variant_name,
+      result: result_ ? { first: result_[0], second: result_[1], third: result_[2] } : null
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/api/races/:raceId/card", async (req, res) => {
   const { raceId } = req.params;
   let match = null;
@@ -50,53 +108,7 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 // TEMPORARY — inspect component entity details to find the internal
 // KeyValueStore address backing the `races` field, so we can query
 // pool state directly. Remove after use.
-app.get("/api/debug/inspect-race-state/:raceId", async (req, res) => {
-  try {
-    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
-    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
-    const gateway = GatewayApiClient.initialize({
-      networkId: NetworkId.Stokenet,
-      applicationName: "debug",
-      basePath: process.env.RADIX_GATEWAY_URL
-    });
 
-    const kvStoreAddress = "internal_keyvaluestore_tdx_2_1kphad3hp6n5v07n6esjywwsaqwntdsxwa8pq45lerww9f8vf9uzex6";
-
-    // u64 key, SBOR-encoded the same way we decoded output earlier: 5c 0a <8 bytes LE>
-    const raceId = BigInt(req.params.raceId);
-    const buf = Buffer.alloc(8);
-    buf.writeBigUInt64LE(raceId);
-    const keyHex = "5c0a" + buf.toString("hex");
-
-    const result = await gateway.state.innerClient.keyValueStoreData({
-      stateKeyValueStoreDataRequest: {
-        key_value_store_address: kvStoreAddress,
-        keys: [{ key_hex: keyHex }]
-      }
-    });
-
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message, stack: err.stack });
-  }
-});
-
-app.get("/api/debug/inspect-component", async (req, res) => {
-  try {
-    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
-    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
-    const gateway = GatewayApiClient.initialize({
-      networkId: NetworkId.Stokenet,
-      applicationName: "debug",
-      basePath: process.env.RADIX_GATEWAY_URL
-    });
-
-    const details = await gateway.state.getEntityDetailsVaultAggregated(process.env.RACE_MARKET_COMPONENT);
-    res.json(details);
-  } catch (err) {
-    res.status(500).json({ error: err.message, stack: err.stack });
-  }
-});
 
 // TEMPORARY — inspect raw HTML of a specific race page to build
 // fetchRaceCard(). Remove after use.
