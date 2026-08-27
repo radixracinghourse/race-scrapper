@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import cron from "node-cron";
 import 'dotenv/config';
-import { fetchTodaysCard, fetchConfirmedResult } from "./scraper.js";
+import { fetchTodaysCard, fetchConfirmedResult, fetchRaceCard } from "./scraper.js";
 import { submitCreateRace, submitRaceResult, submitFinalize, waitForCommit } from "./oracle.js";
 import { saveState, loadState } from "./persistence.js";
 
@@ -19,30 +19,37 @@ app.get("/api/races/today", (req, res) => {
   res.json(todaysCard);
 });
 
-app.get("/health", (req, res) => res.json({ ok: true }));
-
-// TEMPORARY — inspect raw HTML of a specific race page to build
-// fetchRaceCard(). Remove after use.
-app.get("/api/debug/test-race-card", async (req, res) => {
-  try {
-    const { fetchRaceCard } = await import("./scraper.js");
-    const result = await fetchRaceCard(req.query.url);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message, stack: err.stack });
+// Fetches full runner list for one race on demand — not pre-loaded
+// for every race at 6am (too many requests), only when the frontend
+// actually opens that race's card.
+const raceCardCache = new Map();
+app.get("/api/races/:raceId/card", async (req, res) => {
+  const { raceId } = req.params;
+  let match = null;
+  for (const meeting of todaysCard) {
+    const found = meeting.races.find(r => r.raceId === raceId);
+    if (found) { match = found; break; }
   }
-});
+  if (!match) return res.status(404).json({ error: "Race not found in today\'s card" });
 
-app.get("/api/debug/raw-race-html", async (req, res) => {
+  if (raceCardCache.has(raceId)) {
+    return res.json(raceCardCache.get(raceId));
+  }
+
   try {
-    const { fetchRawHtml } = await import("./scraper.js");
-    const target = req.query.url;
-    const html = await fetchRawHtml(target);
-    res.type("text/plain").send(html);
+    const card = await fetchRaceCard(match.sourceUrl);
+    raceCardCache.set(raceId, card);
+    res.json(card);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
+
+app.get("/health", (req, res) => res.json({ ok: true }));
+
+// TEMPORARY — inspect raw HTML of a specific race page to build
+// fetchRaceCard(). Remove after use.
+
 
 // TEMPORARY debug route — manually trigger one create_race submission
 // without waiting for the 6am cron. Remove before production.
