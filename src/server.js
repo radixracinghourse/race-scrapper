@@ -234,7 +234,7 @@ cron.schedule("0 6 * * *", async () => {
     }
   }
   saveState(todaysCard);
-});
+}, { timezone: "Europe/London" });
 
 // Poll for results every 30s. In production this should only poll
 // races whose scheduled off-time has just passed, not everything.
