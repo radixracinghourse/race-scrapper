@@ -144,6 +144,8 @@ export async function fetchTodaysCard() {
       courseKey: m.courseKey,
       going: m.goingDetails,
       weather: m.weather,
+      meetingType: m.meetingType,
+      countryCode: m.countryCode,
       coursePhotoUrl: coursePhotos[meetingId] || null,
       races: meetingRaces
     });
