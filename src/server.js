@@ -45,6 +45,32 @@ function sborU64KeyHex(id) {
 // resilient to the server restarting mid-day (state persistence via
 // Railway Volume isn\'t set up yet) — worst case, a redeploy just
 // creates a fresh on-chain race, which is fine for testnet.
+async // Race times from Racing Post are UK local (Europe/London), not
+// UTC — treating them as literal UTC (what the code did before)
+// left betting open ~1 hour past the actual off-time during BST
+// (British Summer Time). This computes the correct UTC instant by
+// finding Europe/London's real UTC offset for that specific date
+// (handles BST/GMT automatically, no hardcoding).
+function londonOffsetMinutes(dateStr) {
+  const refUTC = new Date(`${dateStr}T12:00:00Z`);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Europe/London", hour12: false,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit"
+  });
+  const p = fmt.formatToParts(refUTC).reduce((acc, x) => { acc[x.type] = x.value; return acc; }, {});
+  const londonAsIfUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return (londonAsIfUTC - refUTC.getTime()) / 60000;
+}
+
+function ukLocalTimeToUnixSeconds(dateStr, timeStr) {
+  const offsetMin = londonOffsetMinutes(dateStr);
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const [hh, mm] = timeStr.split(":").map(Number);
+  const utcMillis = Date.UTC(y, m - 1, d, hh, mm, 0) - offsetMin * 60000;
+  return Math.floor(utcMillis / 1000);
+}
+
 async function ensureOnChainRace(scrapedRaceId) {
   let match = null;
   for (const meeting of todaysCard) {
@@ -54,10 +80,7 @@ async function ensureOnChainRace(scrapedRaceId) {
   if (!match) return null;
   if (match.onChainRaceId) return match;
 
-  const [hh, mm] = match.time.split(":").map(Number);
-  const raceDate = new Date(`${match.date}T00:00:00Z`);
-  raceDate.setUTCHours(hh, mm, 0, 0);
-  const closeTimeUnix = Math.floor(raceDate.getTime() / 1000) - 60;
+  const closeTimeUnix = ukLocalTimeToUnixSeconds(match.date, match.time) - 60;
   const horseNumbers = Array.from({ length: match.runners }, (_, i) => i + 1);
 
   const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
@@ -247,10 +270,7 @@ cron.schedule("0 6 * * *", async () => {
       try {
         // close_time = race off-time minus a small buffer, so betting
         // locks slightly before the horses actually go.
-        const [hh, mm] = race.time.split(":").map(Number);
-        const raceDate = new Date(`${race.date}T00:00:00Z`);
-        raceDate.setUTCHours(hh, mm, 0, 0);
-        const closeTimeUnix = Math.floor(raceDate.getTime() / 1000) - 60;
+        const closeTimeUnix = ukLocalTimeToUnixSeconds(race.date, race.time) - 60;
 
         // Horse numbers 1..N based on runner count. If Racing Post's
         // declared runner list has gaps/withdrawals, this will need
