@@ -14,9 +14,14 @@ app.use(express.json());
 // scraper on every page load, and avoids exposing scraper internals
 // to the client.
 let todaysCard = [];
+let raceHistory = []; // accumulates past days' races so Results tab survives the 6am refresh
 
 app.get("/api/races/today", (req, res) => {
   res.json(todaysCard);
+});
+
+app.get("/api/races/history", (req, res) => {
+  res.json(raceHistory);
 });
 
 // Fetches full runner list for one race on demand — not pre-loaded
@@ -64,7 +69,21 @@ async function ensureOnChainRace(scrapedRaceId) {
 
 app.get("/api/races/:raceId/pool", async (req, res) => {
   try {
-    const match = await ensureOnChainRace(req.params.raceId);
+    let match;
+    if (req.query.noCreate === "true") {
+      // Results view uses this — must NOT lazily create a fresh
+      // on-chain race just to check status, or a long-finished race
+      // would misleadingly show as freshly "Open".
+      for (const meeting of [...todaysCard, ...raceHistory]) {
+        const found = meeting.races.find(r => r.raceId === req.params.raceId);
+        if (found) { match = found; break; }
+      }
+      if (!match || !match.onChainRaceId) {
+        return res.json({ status: "NotTracked", totalPool: "0", finalizedPool: "0", horseStakes: {}, result: null });
+      }
+    } else {
+      match = await ensureOnChainRace(req.params.raceId);
+    }
     if (!match) return res.status(404).json({ error: "Race not found in today\'s card" });
 
     const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
@@ -209,6 +228,18 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 // Pull the racecard once a day, early morning.
 cron.schedule("0 6 * * *", async () => {
   console.log("[cron] fetching today's card");
+
+  // Archive yesterday's meetings before overwriting, capped to the
+  // last 7 days so this doesn't grow unbounded in memory.
+  if (todaysCard.length > 0) {
+    raceHistory.push(...todaysCard);
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    raceHistory = raceHistory.filter(m =>
+      m.races.some(r => new Date(`${r.date}T00:00:00Z`).getTime() >= cutoff)
+    );
+    saveState(todaysCard, "history-archive-only");
+  }
+
   todaysCard = await fetchTodaysCard();
 
   for (const meeting of todaysCard) {
