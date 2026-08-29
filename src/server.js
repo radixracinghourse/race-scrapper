@@ -45,7 +45,8 @@ function sborU64KeyHex(id) {
 // resilient to the server restarting mid-day (state persistence via
 // Railway Volume isn\'t set up yet) — worst case, a redeploy just
 // creates a fresh on-chain race, which is fine for testnet.
-async // Race times from Racing Post are UK local (Europe/London), not
+
+// Race times from Racing Post are UK local (Europe/London), not
 // UTC — treating them as literal UTC (what the code did before)
 // left betting open ~1 hour past the actual off-time during BST
 // (British Summer Time). This computes the correct UTC instant by
