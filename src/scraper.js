@@ -308,7 +308,14 @@ function findSportingLifeMatch(slResults, courseName, time) {
   );
 }
 
-export async function fetchConfirmedResult(raceId, date, courseName, time) {
+const CROSS_CHECK_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
+
+// `firstSeenAt` (unix ms) is when Racing Post FIRST showed a result
+// for this race — passed in by the caller, which tracks it per
+// race. Used to fall back to single-source trust after an hour if
+// Sporting Life never posts a matching result, so a race can't get
+// stuck unfinalized forever over one missing source.
+export async function fetchConfirmedResult(raceId, date, courseName, time, firstSeenAt) {
   const primary = parseRaceResult(await fetchRaceResultRaw(raceId, date));
   if (!primary) return null; // Racing Post doesn't have it yet — nothing to cross-check
 
@@ -317,24 +324,34 @@ export async function fetchConfirmedResult(raceId, date, courseName, time) {
     return primary;
   }
 
+  const timedOut = firstSeenAt && (Date.now() - firstSeenAt > CROSS_CHECK_TIMEOUT_MS);
+
   try {
     const slResults = await fetchSportingLifeResults();
     const match = findSportingLifeMatch(slResults, courseName, time);
     if (!match) {
+      if (timedOut) {
+        console.warn(`[scraper] cross-check timeout (1hr) for ${courseName} ${time} — falling back to Racing Post alone`);
+        return primary;
+      }
       console.warn(`[scraper] no Sporting Life match yet for ${courseName} ${time} — waiting for second source`);
-      return null; // don't trust a single source; try again next poll
+      return null;
     }
     const secondary = extractSportingLifeResult(match);
-    if (!secondary) return null;
+    if (!secondary) {
+      return timedOut ? primary : null;
+    }
 
     const agrees = primary.first === secondary.first && primary.second === secondary.second && primary.third === secondary.third;
     if (!agrees) {
+      // A genuine disagreement is never auto-resolved by timeout —
+      // that's a real conflict, not a missing-data situation.
       console.error(`[scraper] MISMATCH for ${courseName} ${time}: RP=${JSON.stringify(primary)} SL=${JSON.stringify(secondary)}`);
-      return null; // disagreement — never submit, flag for manual review
+      return null;
     }
     return primary;
   } catch (err) {
     console.error("[scraper] Sporting Life cross-check failed:", err.message);
-    return null; // fail closed — no cross-check possible, don't submit unverified
+    return timedOut ? primary : null;
   }
 }

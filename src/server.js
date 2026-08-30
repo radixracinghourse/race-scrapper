@@ -302,8 +302,12 @@ cron.schedule("*/30 * * * * *", async () => {
       if (!race.onChainRaceId || race.resultSubmitted) continue;
 
       try {
-        const result = await fetchConfirmedResult(race.raceId, race.date, meeting.course, race.time);
-        if (!result) continue; // not finished yet, or parser didn't match — try again next poll
+        if (!race.resultFirstSeenAt) {
+          const rpCheck = await fetchConfirmedResult(race.raceId, race.date, null, null);
+          if (rpCheck) race.resultFirstSeenAt = Date.now();
+        }
+        const result = await fetchConfirmedResult(race.raceId, race.date, meeting.course, race.time, race.resultFirstSeenAt);
+        if (!result) continue; // not finished yet, sources disagree, or still waiting for cross-check
 
         console.log(`[cron] result found for ${meeting.course} ${race.time}:`, result);
         await submitRaceResult(race.onChainRaceId, result.first, result.second, result.third);
