@@ -32,7 +32,7 @@ const raceCardCache = new Map();
 // per horse, status, and (once finalized) the result. This IS the
 // source of truth for yield, not the scraped forecastOdds (which is
 // just informational context from Racing Post).
-const KV_STORE_ADDRESS = "internal_keyvaluestore_tdx_2_1kphad3hp6n5v07n6esjywwsaqwntdsxwa8pq45lerww9f8vf9uzex6";
+const KV_STORE_ADDRESS = "internal_keyvaluestore_tdx_2_1krnmufp2j8dqg7aycuyw3l0jfc8ajss2ss88x0j8qpkwxrcvumg3wk";
 
 function sborU64KeyHex(id) {
   const buf = Buffer.alloc(8);
@@ -225,21 +225,6 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
-app.get("/api/debug/inspect-component", async (req, res) => {
-  try {
-    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
-    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
-    const gateway = GatewayApiClient.initialize({
-      networkId: NetworkId.Stokenet,
-      applicationName: "debug",
-      basePath: process.env.RADIX_GATEWAY_URL
-    });
-    const details = await gateway.state.getEntityDetailsVaultAggregated(process.env.RACE_MARKET_COMPONENT);
-    res.json(details.details.state.fields.find(f => f.field_name === "races"));
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
 // TEMPORARY — verify create_race works on the freshly reset Stokenet ledger
 
