@@ -148,6 +148,8 @@ app.get("/api/races/:raceId/pool", async (req, res) => {
       finalizedPool: get("finalized_pool").value,
       horseStakes,
       status: statusField.variant_name,
+      closeTime: get("close_time").value,
+      serverTimeNow: Math.floor(Date.now() / 1000),
       result: result_ ? { first: result_[0], second: result_[1], third: result_[2] } : null
     });
   } catch (err) {
