@@ -260,11 +260,81 @@ function parseRaceResult(raceObj) {
   return { first: byPosition[1], second: byPosition[2], third: byPosition[3] };
 }
 
-export async function fetchConfirmedResult(raceId, date) {
-  // NOTE: cross-checking against a second independent source
-  // (Timeform) is not built yet — this currently trusts Racing Post
-  // alone. Flagged as a known gap vs. the original "no single
-  // trusted source" design, to close before mainnet.
-  const raw = await fetchRaceResultRaw(raceId, date);
-  return parseRaceResult(raw);
+// Second independent source (Sporting Life), used to cross-check
+// Racing Post before a result is trusted enough to submit on-chain.
+// Confirmed field shape from real data: fastResults[] entries have
+// courseName, time, top_horses[] (usually positions 1-3, but a
+// non-winning favourite sometimes gets bumped to
+// unplaced_favourite[] instead — checked as a fallback for the
+// missing 3rd place).
+async function fetchSportingLifeResults() {
+  const html = await fetchHtml("https://www.sportinglife.com/racing/fast-results");
+  const idx = html.indexOf('"fastResults":[');
+  if (idx === -1) return [];
+  const start = idx + '"fastResults":'.length;
+  let depth = 0, end = start;
+  for (let i = start; i < html.length; i++) {
+    if (html[i] === "[") depth++;
+    else if (html[i] === "]") { depth--; if (depth === 0) { end = i + 1; break; } }
+  }
+  try {
+    return JSON.parse(html.slice(start, end));
+  } catch {
+    return [];
+  }
+}
+
+function extractSportingLifeResult(race) {
+  const byPos = {};
+  for (const h of race.top_horses || []) {
+    if (h.position >= 1 && h.position <= 3) byPos[h.position] = h.saddlecloth_number;
+  }
+  // 3rd place sometimes lands in unplaced_favourite instead of top_horses
+  for (const h of race.unplaced_favourite || []) {
+    if (h.position === 3 && !byPos[3]) byPos[3] = h.saddlecloth_number;
+  }
+  if (!byPos[1] || !byPos[2] || !byPos[3]) return null;
+  return { first: byPos[1], second: byPos[2], third: byPos[3] };
+}
+
+// Matches a Racing Post race to a Sporting Life entry by course name
+// + off-time — there's no shared ID between the two sites, so this
+// is the best available correlation key.
+function findSportingLifeMatch(slResults, courseName, time) {
+  const normalizedCourse = courseName.toLowerCase().replace(/[^a-z]/g, "");
+  return slResults.find(r =>
+    r.time === time &&
+    r.courseName.toLowerCase().replace(/[^a-z]/g, "").includes(normalizedCourse.slice(0, 6))
+  );
+}
+
+export async function fetchConfirmedResult(raceId, date, courseName, time) {
+  const primary = parseRaceResult(await fetchRaceResultRaw(raceId, date));
+  if (!primary) return null; // Racing Post doesn't have it yet — nothing to cross-check
+
+  if (!courseName || !time) {
+    console.warn("[scraper] no course/time given for cross-check, trusting Racing Post alone");
+    return primary;
+  }
+
+  try {
+    const slResults = await fetchSportingLifeResults();
+    const match = findSportingLifeMatch(slResults, courseName, time);
+    if (!match) {
+      console.warn(`[scraper] no Sporting Life match yet for ${courseName} ${time} — waiting for second source`);
+      return null; // don't trust a single source; try again next poll
+    }
+    const secondary = extractSportingLifeResult(match);
+    if (!secondary) return null;
+
+    const agrees = primary.first === secondary.first && primary.second === secondary.second && primary.third === secondary.third;
+    if (!agrees) {
+      console.error(`[scraper] MISMATCH for ${courseName} ${time}: RP=${JSON.stringify(primary)} SL=${JSON.stringify(secondary)}`);
+      return null; // disagreement — never submit, flag for manual review
+    }
+    return primary;
+  } catch (err) {
+    console.error("[scraper] Sporting Life cross-check failed:", err.message);
+    return null; // fail closed — no cross-check possible, don't submit unverified
+  }
 }
