@@ -168,8 +168,12 @@ export async function fetchRaceCard(sourceUrl) {
 
   const horses = raceObj.runners
     .filter(r => !r.nonRunner)
-    .map(r => ({
-      number: r.startNumber,
+    .map((r, idx) => ({
+      // startNumber is sometimes null on early/antepost racecards
+      // before saddle cloth numbers are drawn — fall back to array
+      // position so number is never undefined (that broke horse
+      // selection and produced invalid on-chain manifests).
+      number: r.startNumber ?? (idx + 1),
       name: r.horseName,
       jockey: r.jockeyName,
       trainer: r.trainerName,
