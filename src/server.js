@@ -225,6 +225,18 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// TEMPORARY — verify create_race works on the freshly reset Stokenet ledger
+app.get("/api/debug/test-create-race", async (req, res) => {
+  try {
+    const { submitCreateRace } = await import("./oracle.js");
+    const closeTimeUnix = Math.floor(Date.now() / 1000) + 3600;
+    const raceId = await submitCreateRace([1, 2, 3, 4], closeTimeUnix);
+    res.json({ success: true, raceId });
+  } catch (err) {
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
 // TEMPORARY — for researching a second results source. Remove after use.
 
 // TEMPORARY — inspect component entity details to find the internal
