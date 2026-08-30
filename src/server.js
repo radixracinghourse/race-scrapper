@@ -225,6 +225,22 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+app.get("/api/debug/inspect-component", async (req, res) => {
+  try {
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "debug",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+    const details = await gateway.state.getEntityDetailsVaultAggregated(process.env.RACE_MARKET_COMPONENT);
+    res.json(details.details.state.fields.find(f => f.field_name === "races"));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // TEMPORARY — verify create_race works on the freshly reset Stokenet ledger
 
 // TEMPORARY — for researching a second results source. Remove after use.
