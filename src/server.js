@@ -225,6 +225,16 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+app.get("/api/debug/raw-url", async (req, res) => {
+  try {
+    const { fetchRawHtml } = await import("./scraper.js");
+    const html = await fetchRawHtml(req.query.url);
+    res.type("text/plain").send(html);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 
 // TEMPORARY — verify create_race works on the freshly reset Stokenet ledger
 
