@@ -14,8 +14,40 @@ const RACINGPOST_BASE = "https://www.racingpost.com";
 // real headless Chromium instead of axios. This is heavier per
 // request, so callers should cache results, not fetch on every hit.
 let browserPromise = null;
+let browserLaunchedAt = 0;
+let browserUseCount = 0;
+let activeRequests = 0;
+
+const BROWSER_MAX_AGE_MS = 30 * 60 * 1000;
+const BROWSER_MAX_USES = 100;
+
+async function recycleBrowserWhenIdle(oldBrowserPromise) {
+  while (activeRequests > 0) {
+    await new Promise(r => setTimeout(r, 500));
+  }
+  try {
+    const old = await oldBrowserPromise;
+    await old.close();
+    console.log("[scraper] recycled Puppeteer browser (age/use limit reached)");
+  } catch (err) {
+    console.error("[scraper] error closing stale browser:", err.message);
+  }
+}
+
 function getBrowser() {
+  const isStale = browserPromise && (
+    Date.now() - browserLaunchedAt > BROWSER_MAX_AGE_MS ||
+    browserUseCount >= BROWSER_MAX_USES
+  );
+
+  if (isStale) {
+    recycleBrowserWhenIdle(browserPromise);
+    browserPromise = null;
+  }
+
   if (!browserPromise) {
+    browserLaunchedAt = Date.now();
+    browserUseCount = 0;
     browserPromise = puppeteer.launch({
       headless: true,
       args: ["--no-sandbox", "--disable-setuid-sandbox"]
@@ -29,16 +61,22 @@ export async function fetchRawHtml(url) {
 }
 
 async function fetchHtml(url) {
-  const browser = await getBrowser();
-  const page = await browser.newPage();
+  browserUseCount++;
+  activeRequests++;
   try {
-    await page.setUserAgent(
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-    );
-    await page.goto(url, { waitUntil: "networkidle2", timeout: 20000 });
-    return await page.content();
+    const browser = await getBrowser();
+    const page = await browser.newPage();
+    try {
+      await page.setUserAgent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+      );
+      await page.goto(url, { waitUntil: "networkidle2", timeout: 20000 });
+      return await page.content();
+    } finally {
+      await page.close();
+    }
   } finally {
-    await page.close();
+    activeRequests--;
   }
 }
 
