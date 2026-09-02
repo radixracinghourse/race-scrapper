@@ -227,15 +227,6 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
-app.get("/api/debug/test-rescue/:raceId", async (req, res) => {
-  try {
-    const { submitRescueOrphanedPool } = await import("./oracle.js");
-    const intentHash = await submitRescueOrphanedPool(req.params.raceId);
-    res.json({ success: true, intentHash });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
 
 
