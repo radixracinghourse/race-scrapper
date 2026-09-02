@@ -24,6 +24,29 @@ app.get("/api/races/history", (req, res) => {
   res.json(raceHistory);
 });
 
+// Returns Racing Post's own result for a race directly (no on-chain
+// tracking required) — used by the Results tab so ALL finished
+// races show up, not just ones someone happened to open in-app.
+app.get("/api/races/:raceId/racing-post-result", async (req, res) => {
+  try {
+    const { fetchRaceResultRaw } = await import("./scraper.js");
+    const raw = await fetchRaceResultRaw(req.params.raceId, req.query.date);
+    if (!raw || raw.isResult !== true || !Array.isArray(raw.runners)) {
+      return res.json({ result: null });
+    }
+    const byPos = {};
+    for (const r of raw.runners) {
+      if (r.position === "1st") byPos[1] = parseInt(r.saddleCloth, 10);
+      if (r.position === "2nd") byPos[2] = parseInt(r.saddleCloth, 10);
+      if (r.position === "3rd") byPos[3] = parseInt(r.saddleCloth, 10);
+    }
+    if (!byPos[1] || !byPos[2] || !byPos[3]) return res.json({ result: null });
+    res.json({ result: { first: byPos[1], second: byPos[2], third: byPos[3] } });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Fetches full runner list for one race on demand — not pre-loaded
 // for every race at 6am (too many requests), only when the frontend
 // actually opens that race's card.
