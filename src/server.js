@@ -86,7 +86,7 @@ async function ensureOnChainRace(scrapedRaceId) {
 
   const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
   match.onChainRaceId = raceId;
-  saveState(todaysCard);
+  await saveState(todaysCard, raceHistory);
   console.log(`[lazy] created on-chain race ${raceId} for ${match.raceId} on demand`);
   return match;
 }
@@ -267,7 +267,7 @@ cron.schedule("0 6 * * *", async () => {
     raceHistory = raceHistory.filter(m =>
       m.races.some(r => new Date(`${r.date}T00:00:00Z`).getTime() >= cutoff)
     );
-    saveState(todaysCard, "history-archive-only");
+    await saveState(todaysCard, raceHistory);
   }
 
   todaysCard = await fetchTodaysCard();
@@ -293,7 +293,7 @@ cron.schedule("0 6 * * *", async () => {
       }
     }
   }
-  saveState(todaysCard);
+  await saveState(todaysCard, raceHistory);
 }, { timezone: "Europe/London" });
 
 // Poll for results every 30s. In production this should only poll
@@ -316,7 +316,7 @@ cron.schedule("*/30 * * * * *", async () => {
         race.resultSubmitted = true;
         race.resultSubmittedAt = Date.now();
         console.log(`[cron] submitted result for on-chain race ${race.onChainRaceId}`);
-        saveState(todaysCard);
+        await saveState(todaysCard, raceHistory);
       } catch (err) {
         console.error(`[cron] failed processing result for ${meeting.course} ${race.time}:`, err.message);
       }
@@ -338,7 +338,7 @@ cron.schedule("*/2 * * * *", async () => {
         await submitFinalize(race.onChainRaceId);
         race.finalized = true;
         console.log(`[cron] finalized on-chain race ${race.onChainRaceId}`);
-        saveState(todaysCard);
+        await saveState(todaysCard, raceHistory);
       } catch (err) {
         console.error(`[cron] failed finalizing race ${race.onChainRaceId}:`, err.message);
       }
@@ -349,10 +349,11 @@ cron.schedule("*/2 * * * *", async () => {
 // Fetch once immediately on boot, don't wait for the 6am cron —
 // otherwise the API stays empty until the next scheduled run.
 (async () => {
-  const resumed = loadState();
-  if (resumed) {
-    todaysCard = resumed;
-    console.log(`[startup] resumed ${todaysCard.length} meetings from saved state`);
+  const resumed = await loadState();
+  raceHistory = resumed.raceHistory || [];
+  if (resumed.todaysCard) {
+    todaysCard = resumed.todaysCard;
+    console.log(`[startup] resumed ${todaysCard.length} meetings + ${raceHistory.length} archived from saved state`);
     return;
   }
 
@@ -360,7 +361,7 @@ cron.schedule("*/2 * * * *", async () => {
   try {
     todaysCard = await fetchTodaysCard();
     console.log(`[startup] loaded ${todaysCard.length} meetings`);
-    saveState(todaysCard);
+    await saveState(todaysCard, raceHistory);
   } catch (err) {
     console.error("[startup] fetchTodaysCard failed:", err.message);
   }

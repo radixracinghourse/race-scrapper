@@ -1,49 +1,65 @@
-// persistence.js — saves/loads todaysCard state to disk so a
-// server restart mid-day doesn't lose track of races that already
-// have an onChainRaceId, resultSubmitted, or finalized status.
-//
-// STATE_DIR should point to a Railway Volume mount (ephemeral
-// filesystem otherwise — this file won't survive a redeploy without
-// one). Defaults to /data, matching Railway's common volume convention.
+// persistence.js — saves/loads todaysCard + raceHistory state to
+// Upstash Redis (via REST API over plain HTTPS) instead of the
+// local filesystem. This survives Railway restarts/redeploys
+// reliably, since it's an external service unaffected by the
+// container being wiped — no Railway Volume needed.
 
-import fs from "node:fs";
-import path from "node:path";
+const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL;
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 
-const STATE_DIR = process.env.STATE_DIR || "/data";
-const STATE_FILE = path.join(STATE_DIR, "todays-card.json");
+const STATE_KEY = "race-scraper:todays-card";
 
-export function saveState(todaysCard) {
+async function upstashCommand(...args) {
+  const path = args.map(a => encodeURIComponent(a)).join("/");
+  const res = await fetch(`${UPSTASH_URL}/${path}`, {
+    headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
+  });
+  if (!res.ok) throw new Error(`Upstash error ${res.status}: ${await res.text()}`);
+  const data = await res.json();
+  return data.result;
+}
+
+export async function saveState(todaysCard, raceHistory) {
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) {
+    console.warn("[persistence] Upstash not configured — state will not survive a restart");
+    return;
+  }
   try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
     const payload = {
       savedAt: new Date().toISOString(),
       date: new Date().toISOString().slice(0, 10),
-      todaysCard
+      todaysCard,
+      raceHistory: raceHistory || []
     };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(payload, null, 2));
+    await upstashCommand("SET", STATE_KEY, JSON.stringify(payload));
   } catch (err) {
-    // Non-fatal: if there's no volume mounted, this just means we
-    // fall back to re-fetching on next startup instead of resuming.
     console.error("[persistence] failed to save state:", err.message);
   }
 }
 
-// Returns the saved todaysCard only if it's from TODAY (UTC) —
-// stale data from a previous day should never be resumed, since
-// races and their on-chain IDs are date-specific.
-export function loadState() {
+// Returns { todaysCard, raceHistory } — todaysCard only if it's from
+// TODAY (UTC), since races and their on-chain IDs are date-specific.
+// raceHistory is returned regardless of date (it's meant to
+// accumulate across days).
+export async function loadState() {
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) {
+    console.warn("[persistence] Upstash not configured — starting with empty state");
+    return { todaysCard: null, raceHistory: [] };
+  }
   try {
-    if (!fs.existsSync(STATE_FILE)) return null;
-    const payload = JSON.parse(fs.readFileSync(STATE_FILE, "utf-8"));
+    const raw = await upstashCommand("GET", STATE_KEY);
+    if (!raw) return { todaysCard: null, raceHistory: [] };
+    const payload = JSON.parse(raw);
     const today = new Date().toISOString().slice(0, 10);
+    const todaysCard = payload.date === today ? payload.todaysCard : null;
     if (payload.date !== today) {
-      console.log(`[persistence] saved state is from ${payload.date}, not today (${today}) — ignoring`);
-      return null;
+      console.log(`[persistence] saved todaysCard is from ${payload.date}, not today (${today}) — ignoring`);
+    } else {
+      console.log(`[persistence] resumed state saved at ${payload.savedAt}`);
     }
-    console.log(`[persistence] resumed state saved at ${payload.savedAt}`);
-    return payload.todaysCard;
+    return { todaysCard, raceHistory: payload.raceHistory || [] };
   } catch (err) {
     console.error("[persistence] failed to load state:", err.message);
-    return null;
+    return { todaysCard: null, raceHistory: [] };
   }
 }
