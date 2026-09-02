@@ -227,6 +227,17 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+app.get("/api/debug/manual-resolve/:raceId", async (req, res) => {
+  try {
+    const { submitRaceResult, submitFinalize } = await import("./oracle.js");
+    await submitRaceResult(req.params.raceId, 1, 2, 3);
+    await submitFinalize(req.params.raceId);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 
 
 // TEMPORARY — verify create_race works on the freshly reset Stokenet ledger
