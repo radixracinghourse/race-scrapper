@@ -227,12 +227,11 @@ app.get("/api/races/:raceId/card", async (req, res) => {
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
-app.get("/api/debug/manual-resolve/:raceId", async (req, res) => {
+app.get("/api/debug/test-rescue/:raceId", async (req, res) => {
   try {
-    const { submitRaceResult, submitFinalize } = await import("./oracle.js");
-    await submitRaceResult(req.params.raceId, 1, 2, 3);
-    await submitFinalize(req.params.raceId);
-    res.json({ success: true });
+    const { submitRescueOrphanedPool } = await import("./oracle.js");
+    const intentHash = await submitRescueOrphanedPool(req.params.raceId);
+    res.json({ success: true, intentHash });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

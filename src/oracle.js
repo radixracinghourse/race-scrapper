@@ -189,8 +189,38 @@ export async function submitRaceResult(raceId, first, second, third) {
   return signAndSubmit(manifest);
 }
 
+function buildRescueManifestString(raceId) {
+  return `
+CALL_METHOD
+    Address("${ORACLE_ACCOUNT}")
+    "lock_fee"
+    Decimal("10")
+;
+CALL_METHOD
+    Address("${ORACLE_ACCOUNT}")
+    "create_proof_of_amount"
+    Address("${OWNER_BADGE}")
+    Decimal("1")
+;
+CALL_METHOD
+    Address("${COMPONENT}")
+    "rescue_orphaned_pool"
+    ${raceId}u64
+;
+CALL_METHOD
+    Address("${ORACLE_ACCOUNT}")
+    "deposit_batch"
+    Expression("ENTIRE_WORKTOP")
+;`.trim();
+}
+
 export async function submitFinalize(raceId) {
   const manifest = buildFinalizeManifestString(raceId);
+  return signAndSubmit(manifest);
+}
+
+export async function submitRescueOrphanedPool(raceId) {
+  const manifest = buildRescueManifestString(raceId);
   return signAndSubmit(manifest);
 }
 
