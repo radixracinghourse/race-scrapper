@@ -24,6 +24,54 @@ app.get("/api/races/history", (req, res) => {
   res.json(raceHistory);
 });
 
+// Total volume across every race we've tracked on-chain (today +
+// archived). Queries each race's pool from the Gateway — fine for
+// occasional dashboard use, not called on every page load.
+app.get("/api/stats/total-volume", async (req, res) => {
+  try {
+    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
+    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
+    const gateway = GatewayApiClient.initialize({
+      networkId: NetworkId.Stokenet,
+      applicationName: "race-scraper",
+      basePath: process.env.RADIX_GATEWAY_URL
+    });
+
+    const allMeetings = [...todaysCard, ...raceHistory];
+    const onChainIds = [];
+    for (const m of allMeetings) {
+      for (const r of m.races) {
+        if (r.onChainRaceId) onChainIds.push(r.onChainRaceId);
+      }
+    }
+
+    let total = 0;
+    let raceCount = 0;
+    for (const id of onChainIds) {
+      try {
+        const result = await gateway.state.innerClient.keyValueStoreData({
+          stateKeyValueStoreDataRequest: {
+            key_value_store_address: KV_STORE_ADDRESS,
+            keys: [{ key_hex: sborU64KeyHex(id) }]
+          }
+        });
+        const entry = result.entries?.[0];
+        if (!entry) continue;
+        const fields = entry.value.programmatic_json.fields;
+        const pool = fields.find(f => f.field_name === "total_pool");
+        if (pool) {
+          total += parseFloat(pool.value);
+          raceCount++;
+        }
+      } catch {}
+    }
+
+    res.json({ totalVolume: total, raceCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Returns Racing Post's own result for a race directly (no on-chain
 // tracking required) — used by the Results tab so ALL finished
 // races show up, not just ones someone happened to open in-app.
