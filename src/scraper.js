@@ -245,9 +245,22 @@ function findRaceObjectInPageProps(node, depth = 0, seen = new Set()) {
 // once the UK calendar day rolls over). Confirmed against a real
 // finished race: /results/2026-08-26/ contains a flat array with
 // race objects keyed by raceUid, each holding isResult/runners.
+// Cached per date — the frontend can ask about many races on the
+// same day in quick succession (Results tab checks up to 40 at
+// once), and this page already contains ALL of that day's results
+// in one payload, so there's no reason to re-fetch it per race.
+const resultsPageCache = new Map(); // date -> { data, fetchedAt }
+const RESULTS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+
 async function fetchResultsPageData(date) {
+  const cached = resultsPageCache.get(date);
+  if (cached && Date.now() - cached.fetchedAt < RESULTS_CACHE_TTL_MS) {
+    return cached.data;
+  }
   const html = await fetchHtml(`${RACINGPOST_BASE}/results/${date}/`);
-  return extractNextData(html);
+  const data = extractNextData(html);
+  resultsPageCache.set(date, { data, fetchedAt: Date.now() });
+  return data;
 }
 
 // Finds a single race's result object by raceUid within the
