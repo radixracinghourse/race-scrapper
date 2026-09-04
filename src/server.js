@@ -95,6 +95,38 @@ app.get("/api/races/:raceId/racing-post-result", async (req, res) => {
   }
 });
 
+// Batched version of the above — takes many {raceId, date} pairs in
+// ONE request instead of the frontend firing up to 40 separate HTTP
+// calls (which was unreliable on weak mobile connections). Reuses
+// the same per-date cached results page under the hood.
+app.post("/api/races/racing-post-results-batch", async (req, res) => {
+  try {
+    const { fetchRaceResultRaw } = await import("./scraper.js");
+    const items = req.body?.races || [];
+    const results = await Promise.all(items.map(async ({ raceId, date }) => {
+      try {
+        const raw = await fetchRaceResultRaw(raceId, date);
+        if (!raw || raw.isResult !== true || !Array.isArray(raw.runners)) {
+          return { raceId, result: null };
+        }
+        const byPos = {};
+        for (const r of raw.runners) {
+          if (r.position === "1st") byPos[1] = parseInt(r.saddleCloth, 10);
+          if (r.position === "2nd") byPos[2] = parseInt(r.saddleCloth, 10);
+          if (r.position === "3rd") byPos[3] = parseInt(r.saddleCloth, 10);
+        }
+        if (!byPos[1] || !byPos[2] || !byPos[3]) return { raceId, result: null };
+        return { raceId, result: { first: byPos[1], second: byPos[2], third: byPos[3] } };
+      } catch {
+        return { raceId, result: null };
+      }
+    }));
+    res.json({ results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Fetches full runner list for one race on demand — not pre-loaded
 // for every race at 6am (too many requests), only when the frontend
 // actually opens that race's card.
