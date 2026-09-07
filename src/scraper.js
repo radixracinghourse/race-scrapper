@@ -34,7 +34,7 @@ async function recycleBrowserWhenIdle(oldBrowserPromise) {
   }
 }
 
-function getBrowser() {
+async function getBrowser() {
   const isStale = browserPromise && (
     Date.now() - browserLaunchedAt > BROWSER_MAX_AGE_MS ||
     browserUseCount >= BROWSER_MAX_USES
@@ -50,10 +50,26 @@ function getBrowser() {
     browserUseCount = 0;
     browserPromise = puppeteer.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"]
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage", // /dev/shm is often too small on Railway/Docker containers, causing chrome_crashpad_handler spawn failures (EAGAIN)
+        "--disable-gpu"
+      ]
     });
   }
-  return browserPromise;
+
+  try {
+    return await browserPromise;
+  } catch (err) {
+    // CRITICAL: without this, a single failed launch poisons
+    // browserPromise forever — every subsequent call (every race,
+    // every cron tick) reuses and re-fails on the same broken
+    // promise, which is exactly what caused every race in every
+    // 30s cron cycle to fail identically until a manual redeploy.
+    browserPromise = null;
+    throw err;
+  }
 }
 
 export async function fetchRawHtml(url) {

@@ -11,6 +11,8 @@
     "cheerio": "^1.0.0",
     "node-cron": "^3.0.3",
     "cors": "^2.8.5",
+    "express-rate-limit": "^7.4.0",
+    "express-rate-limit": "^7.4.0",
     "dotenv": "^16.4.5",
     "puppeteer": "^22.15.0",
     "@radixdlt/radix-engine-toolkit": "^1.0.5",

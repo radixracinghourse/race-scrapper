@@ -1,5 +1,7 @@
 import express from "express";
 import cors from "cors";
+import rateLimit from "express-rate-limit";
+import rateLimit from "express-rate-limit";
 import cron from "node-cron";
 import 'dotenv/config';
 import { fetchTodaysCard, fetchConfirmedResult, fetchRaceCard } from "./scraper.js";
@@ -9,6 +11,48 @@ import { saveState, loadState } from "./persistence.js";
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// General limiter for the whole API — generous enough for normal
+// browsing, but stops naive scripted abuse.
+const generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60, // 60 req/min per IP
+  standardHeaders: true,
+  legacyHeaders: false
+});
+app.use("/api/", generalLimiter);
+
+// Stricter limiter specifically for endpoints that can trigger real
+// on-chain transactions (lazy race creation pays testnet XRD fees
+// from our oracle wallet) or spin up a Puppeteer page (costly).
+const expensiveLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20, // 20 req/min per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests to this endpoint, please slow down." }
+});
+
+// General limiter for the whole API — generous enough for normal
+// browsing, but stops naive scripted abuse.
+const generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60, // 60 req/min per IP
+  standardHeaders: true,
+  legacyHeaders: false
+});
+app.use("/api/", generalLimiter);
+
+// Stricter limiter specifically for endpoints that can trigger real
+// on-chain transactions (lazy race creation pays testnet XRD fees
+// from our oracle wallet) or spin up a Puppeteer page (costly).
+const expensiveLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20, // 20 req/min per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests to this endpoint, please slow down." }
+});
 
 // In-memory cache the frontend reads from — avoids hitting the
 // scraper on every page load, and avoids exposing scraper internals
