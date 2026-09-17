@@ -17,9 +17,10 @@ let browserPromise = null;
 let browserLaunchedAt = 0;
 let browserUseCount = 0;
 let activeRequests = 0;
+let launchMutex = null; // prevents multiple concurrent launch() calls from different cron ticks stacking up and exhausting OS process/memory limits at once
 
 const BROWSER_MAX_AGE_MS = 30 * 60 * 1000;
-const BROWSER_MAX_USES = 100;
+const BROWSER_MAX_USES = 40; // lowered — recycle more often to keep memory pressure down on constrained containers
 
 async function recycleBrowserWhenIdle(oldBrowserPromise) {
   while (activeRequests > 0) {
@@ -46,27 +47,38 @@ async function getBrowser() {
   }
 
   if (!browserPromise) {
-    browserLaunchedAt = Date.now();
-    browserUseCount = 0;
-    browserPromise = puppeteer.launch({
-      headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage", // /dev/shm is often too small on Railway/Docker containers, causing chrome_crashpad_handler spawn failures (EAGAIN)
-        "--disable-gpu"
-      ]
-    });
+    // Serialize concurrent launch attempts — if two cron ticks (e.g.
+    // result-polling + finalize) both find browserPromise empty at
+    // the same instant, only one should actually call launch().
+    if (launchMutex) {
+      await launchMutex;
+    } else {
+      launchMutex = (async () => {
+        browserLaunchedAt = Date.now();
+        browserUseCount = 0;
+        try {
+          browserPromise = await puppeteer.launch({
+            headless: true,
+            args: [
+              "--no-sandbox",
+              "--disable-setuid-sandbox",
+              "--disable-dev-shm-usage",
+              "--disable-gpu",
+              "--single-process", // fewer OS processes per browser — critical on resource-constrained containers hitting EAGAIN on posix_spawn
+              "--no-zygote"
+            ]
+          });
+        } finally {
+          launchMutex = null;
+        }
+      })();
+      await launchMutex;
+    }
   }
 
   try {
     return await browserPromise;
   } catch (err) {
-    // CRITICAL: without this, a single failed launch poisons
-    // browserPromise forever — every subsequent call (every race,
-    // every cron tick) reuses and re-fails on the same broken
-    // promise, which is exactly what caused every race in every
-    // 30s cron cycle to fail identically until a manual redeploy.
     browserPromise = null;
     throw err;
   }
