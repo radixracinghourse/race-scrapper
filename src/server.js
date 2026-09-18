@@ -219,7 +219,20 @@ async function ensureOnChainRace(scrapedRaceId) {
     console.error(`[lazy] REFUSING to create race for ${match.raceId} (${match.date} ${match.time}): computed closeTimeUnix=${closeTimeUnix} is not safely in the future (now=${nowUnix}). Skipping on-chain creation.`);
     return match;
   }
-  const horseNumbers = Array.from({ length: match.runners }, (_, i) => i + 1);
+  // Runner count isn't the same as the actual declared saddle-cloth
+  // numbers when there are withdrawals (e.g. 9 runners but numbers
+  // 1-12 with gaps at 4/8/11) — using 1..N here caused submit_result
+  // to panic with "Unknown horse" once a withdrawn number won.
+  let horseNumbers;
+  try {
+    const { horses } = await fetchRaceCard(match.sourceUrl);
+    horseNumbers = horses.length > 0
+      ? horses.map(h => h.number)
+      : Array.from({ length: match.runners }, (_, i) => i + 1);
+  } catch (err) {
+    console.error(`[lazy] fetchRaceCard failed for ${match.raceId}, falling back to sequential horse numbers: ${err.message}`);
+    horseNumbers = Array.from({ length: match.runners }, (_, i) => i + 1);
+  }
 
   const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
   match.onChainRaceId = raceId;
@@ -422,11 +435,20 @@ cron.schedule("0 6 * * *", async () => {
           continue;
         }
 
-        // Horse numbers 1..N based on runner count. If Racing Post's
-        // declared runner list has gaps/withdrawals, this will need
-        // the real declared numbers instead — flagging as a known
-        // simplification for now.
-        const horseNumbers = Array.from({ length: race.runners }, (_, i) => i + 1);
+        // Runner count isn't the same as the actual declared
+        // saddle-cloth numbers when there are withdrawals — using
+        // 1..N caused submit_result to panic with "Unknown horse"
+        // once a withdrawn number ended up placed.
+        let horseNumbers;
+        try {
+          const { horses } = await fetchRaceCard(race.sourceUrl);
+          horseNumbers = horses.length > 0
+            ? horses.map(h => h.number)
+            : Array.from({ length: race.runners }, (_, i) => i + 1);
+        } catch (err) {
+          console.error(`[cron] fetchRaceCard failed for ${race.raceId}, falling back to sequential horse numbers: ${err.message}`);
+          horseNumbers = Array.from({ length: race.runners }, (_, i) => i + 1);
+        }
 
         const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
         race.onChainRaceId = raceId;
@@ -444,7 +466,7 @@ cron.schedule("0 6 * * *", async () => {
 cron.schedule("*/30 * * * * *", async () => {
   for (const meeting of todaysCard) {
     for (const race of meeting.races) {
-      if (!race.onChainRaceId || race.resultSubmitted) continue;
+      if (!race.onChainRaceId || race.resultSubmitted || race.resultSubmitFailed) continue;
 
       try {
         if (!race.resultFirstSeenAt) {
@@ -461,6 +483,19 @@ cron.schedule("*/30 * * * * *", async () => {
         console.log(`[cron] submitted result for on-chain race ${race.onChainRaceId}`);
         await saveState(todaysCard, raceHistory);
       } catch (err) {
+        // The contract commits-but-rejects (e.g. "Unknown horse") when
+        // the race was registered with wrong horse numbers — retrying
+        // that every 30s forever just burns oracle gas for nothing.
+        // Stop polling this race and flag it for manual review
+        // (cancel_race / rescue_orphaned_pool) instead of network
+        // errors (Puppeteer/Connection closed etc.), which SHOULD
+        // keep retrying.
+        if (err.message && err.message.includes("committed with status CommittedFailure")) {
+          console.error(`[cron] result submission for ${meeting.course} ${race.time} REJECTED on-chain (${err.message}) — marking resultSubmitFailed, will stop retrying. Needs manual review.`);
+          race.resultSubmitFailed = true;
+          await saveState(todaysCard, raceHistory);
+          continue;
+        }
         console.error(`[cron] failed processing result for ${meeting.course} ${race.time}:`, err.message);
       }
     }
@@ -474,7 +509,7 @@ cron.schedule("*/2 * * * *", async () => {
   const DISPUTE_WINDOW_MS = 10 * 60 * 1000;
   for (const meeting of todaysCard) {
     for (const race of meeting.races) {
-      if (!race.resultSubmitted || race.finalized) continue;
+      if (!race.resultSubmitted || race.finalized || race.resultSubmitFailed) continue;
       if (Date.now() - race.resultSubmittedAt < DISPUTE_WINDOW_MS) continue;
 
       try {
