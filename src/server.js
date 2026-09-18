@@ -410,18 +410,36 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 cron.schedule("0 6 * * *", async () => {
   console.log("[cron] fetching today's card");
 
-  // Archive yesterday's meetings before overwriting, capped to the
-  // last 7 days so this doesn't grow unbounded in memory.
+  // Fetch the replacement card FIRST, before touching anything. If
+  // this throws or comes back empty, bail out completely: keep
+  // yesterday's card untouched in memory and DON'T persist anything,
+  // so a bad fetch can never overwrite good saved state with a
+  // date-tagged-as-today-but-actually-stale payload (that silently
+  // passed the startup staleness check and caused today's outage).
+  let newCard;
+  try {
+    newCard = await fetchTodaysCard();
+  } catch (err) {
+    console.error(`[cron] FAILED to fetch today's card — keeping yesterday's card untouched in memory, will retry same time tomorrow:`, err.message);
+    return;
+  }
+  if (!newCard || newCard.length === 0) {
+    console.error("[cron] fetchTodaysCard returned no meetings — keeping yesterday's card untouched, not archiving/overwriting.");
+    return;
+  }
+
+  // Archive yesterday's meetings only now that we know we have a
+  // real replacement, capped to the last 7 days so this doesn't
+  // grow unbounded in memory.
   if (todaysCard.length > 0) {
     raceHistory.push(...todaysCard);
     const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
     raceHistory = raceHistory.filter(m =>
       m.races.some(r => new Date(`${r.date}T00:00:00Z`).getTime() >= cutoff)
     );
-    await saveState(todaysCard, raceHistory);
   }
 
-  todaysCard = await fetchTodaysCard();
+  todaysCard = newCard;
 
   for (const meeting of todaysCard) {
     for (const race of meeting.races) {
