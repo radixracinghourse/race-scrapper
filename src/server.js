@@ -8,6 +8,12 @@ import { submitCreateRace, submitRaceResult, submitFinalize, waitForCommit } fro
 import { saveState, loadState } from "./persistence.js";
 
 const app = express();
+// Railway sits in front of us as a reverse proxy and adds
+// X-Forwarded-For. Trust exactly 1 hop (Railway's edge) so
+// express-rate-limit can safely read the real client IP instead of
+// throwing ERR_ERL_UNEXPECTED_X_FORWARDED_FOR. `true` would trust
+// every hop, which lets a client spoof its own IP via the header.
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json());
 
@@ -208,6 +214,11 @@ async function ensureOnChainRace(scrapedRaceId) {
   if (match.onChainRaceId) return match;
 
   const closeTimeUnix = ukLocalTimeToUnixSeconds(match.date, match.time) - 60;
+  const nowUnix = Math.floor(Date.now() / 1000);
+  if (closeTimeUnix < nowUnix + 300) {
+    console.error(`[lazy] REFUSING to create race for ${match.raceId} (${match.date} ${match.time}): computed closeTimeUnix=${closeTimeUnix} is not safely in the future (now=${nowUnix}). Skipping on-chain creation.`);
+    return match;
+  }
   const horseNumbers = Array.from({ length: match.runners }, (_, i) => i + 1);
 
   const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
@@ -405,6 +416,11 @@ cron.schedule("0 6 * * *", async () => {
         // close_time = race off-time minus a small buffer, so betting
         // locks slightly before the horses actually go.
         const closeTimeUnix = ukLocalTimeToUnixSeconds(race.date, race.time) - 60;
+        const nowUnix = Math.floor(Date.now() / 1000);
+        if (closeTimeUnix < nowUnix + 300) {
+          console.error(`[cron] REFUSING to create race for ${meeting.course} ${race.time} (${race.date}): computed closeTimeUnix=${closeTimeUnix} is not safely in the future (now=${nowUnix}). Skipping.`);
+          continue;
+        }
 
         // Horse numbers 1..N based on runner count. If Racing Post's
         // declared runner list has gaps/withdrawals, this will need
