@@ -27,20 +27,6 @@ const generalLimiter = rateLimit({
 });
 app.use("/api/", generalLimiter);
 
-// TEMPORARY debug route — manually creates a throwaway on-chain race
-// with a known-good closeTime (1hr from now) and 3 dummy horses, to
-// verify the payment_resource argument fix in isolation from real
-// scraped data. REMOVE after use.
-app.get("/api/debug/test-create-race", async (req, res) => {
-  try {
-    const offsetSeconds = parseInt(req.query.offset || "3600", 10);
-    const closeTimeUnix = Math.floor(Date.now() / 1000) + offsetSeconds;
-    const raceId = await submitCreateRace([1, 2, 3], closeTimeUnix);
-    res.json({ onChainRaceId: raceId, closeTimeUnixSent: closeTimeUnix, offsetSeconds });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
 // Stricter limiter specifically for endpoints that can trigger real
 // on-chain transactions (lazy race creation pays testnet XRD fees
@@ -179,7 +165,17 @@ const raceCardCache = new Map();
 // per horse, status, and (once finalized) the result. This IS the
 // source of truth for yield, not the scraped forecastOdds (which is
 // just informational context from Racing Post).
-const KV_STORE_ADDRESS = "internal_keyvaluestore_tdx_2_1krnmufp2j8dqg7aycuyw3l0jfc8ajss2ss88x0j8qpkwxrcvumg3wk";
+// This MUST always match the live RaceMarket component's "races"
+// KeyValueStore internal address — it changes if the component is
+// ever redeployed/reinstantiated. A stale hardcoded value here was
+// the root cause of pool queries silently reading a completely
+// different (old/abandoned) KeyValueStore: closeTime, status, and
+// stakes all looked corrupted because we were reading leftover data
+// from a previous deployment, not the races we were actually
+// creating. Verify with:
+//   POST /state/entity/details {"addresses":["<COMPONENT>"]}
+// and check the "races" field's KeyValueStore address.
+const KV_STORE_ADDRESS = "internal_keyvaluestore_tdx_2_1kp64ynuyv79mslsv8jjyf7exwknp7t32jfut6wvlc7vq9k9fdmtjsl";
 
 function sborU64KeyHex(id) {
   const buf = Buffer.alloc(8);
