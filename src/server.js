@@ -27,6 +27,20 @@ const generalLimiter = rateLimit({
 });
 app.use("/api/", generalLimiter);
 
+// TEMPORARY debug route — manually creates a throwaway on-chain race
+// with a known-good closeTime (1hr from now) and 3 dummy horses, to
+// verify the payment_resource argument fix in isolation from real
+// scraped data. REMOVE after use.
+app.get("/api/debug/test-create-race", async (req, res) => {
+  try {
+    const closeTimeUnix = Math.floor(Date.now() / 1000) + 3600;
+    const raceId = await submitCreateRace([1, 2, 3], closeTimeUnix);
+    res.json({ onChainRaceId: raceId, closeTimeUnixSent: closeTimeUnix });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Stricter limiter specifically for endpoints that can trigger real
 // on-chain transactions (lazy race creation pays testnet XRD fees
 // from our oracle wallet) or spin up a Puppeteer page (costly).

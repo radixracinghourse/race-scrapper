@@ -76,6 +76,7 @@ CALL_METHOD
 }
 
 const OWNER_BADGE = process.env.RACE_MARKET_OWNER_BADGE;
+const TOTE_RESOURCE = process.env.TOTE_RESOURCE;
 
 function buildCreateRaceManifestString(horseNumbers, closeTimeUnix) {
   const horsesArg = horseNumbers.map(n => `${n}u8`).join(", ");
@@ -96,6 +97,7 @@ CALL_METHOD
     "create_race"
     Array<U8>(${horsesArg})
     ${closeTimeUnix}i64
+    Address("${TOTE_RESOURCE}")
 ;
 CALL_METHOD
     Address("${ORACLE_ACCOUNT}")
