@@ -443,6 +443,17 @@ cron.schedule("0 6 * * *", async () => {
 
   for (const meeting of todaysCard) {
     for (const race of meeting.races) {
+      // Racing Post's overview page can take minutes to fully iterate
+      // (150+ races, ~5-7s each due to Puppeteer). If a user opens a
+      // race's /pool page during that window, the lazy path
+      // (ensureOnChainRace) can create it on-chain first. Without this
+      // check, this loop would unconditionally create it AGAIN here,
+      // producing two on-chain races for the same real-world race and
+      // opening a window for the two concurrent creations to race
+      // against each other. Skip anything the lazy path already beat
+      // us to.
+      if (race.onChainRaceId) continue;
+
       try {
         // close_time = race off-time minus a small buffer, so betting
         // locks slightly before the horses actually go.
