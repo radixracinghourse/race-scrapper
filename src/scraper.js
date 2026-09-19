@@ -391,7 +391,7 @@ function findSportingLifeMatch(slResults, courseName, time) {
   );
 }
 
-const CROSS_CHECK_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
+const CROSS_CHECK_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes (was 1hr — too long for users watching claim status, but keep enough margin for the second source to catch up)
 
 // `firstSeenAt` (unix ms) is when Racing Post FIRST showed a result
 // for this race — passed in by the caller, which tracks it per
@@ -414,7 +414,7 @@ export async function fetchConfirmedResult(raceId, date, courseName, time, first
     const match = findSportingLifeMatch(slResults, courseName, time);
     if (!match) {
       if (timedOut) {
-        console.warn(`[scraper] cross-check timeout (1hr) for ${courseName} ${time} — falling back to Racing Post alone`);
+        console.warn(`[scraper] cross-check timeout (30min) for ${courseName} ${time} — falling back to Racing Post alone`);
         return primary;
       }
       console.warn(`[scraper] no Sporting Life match yet for ${courseName} ${time} — waiting for second source`);
