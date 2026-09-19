@@ -33,9 +33,10 @@ app.use("/api/", generalLimiter);
 // scraped data. REMOVE after use.
 app.get("/api/debug/test-create-race", async (req, res) => {
   try {
-    const closeTimeUnix = Math.floor(Date.now() / 1000) + 3600;
+    const offsetSeconds = parseInt(req.query.offset || "3600", 10);
+    const closeTimeUnix = Math.floor(Date.now() / 1000) + offsetSeconds;
     const raceId = await submitCreateRace([1, 2, 3], closeTimeUnix);
-    res.json({ onChainRaceId: raceId, closeTimeUnixSent: closeTimeUnix });
+    res.json({ onChainRaceId: raceId, closeTimeUnixSent: closeTimeUnix, offsetSeconds });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

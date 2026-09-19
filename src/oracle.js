@@ -97,7 +97,6 @@ CALL_METHOD
     "create_race"
     Array<U8>(${horsesArg})
     ${closeTimeUnix}i64
-    Address("${TOTE_RESOURCE}")
 ;
 CALL_METHOD
     Address("${ORACLE_ACCOUNT}")
