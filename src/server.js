@@ -21,7 +21,10 @@ app.use(express.json());
 // browsing, but stops naive scripted abuse.
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 60, // 60 req/min per IP
+  max: 240, // 240 req/min per IP — raised from 60 since the frontend
+            // now legitimately fires many parallel reads per page
+            // load (winners ticker, per-race pool lookups in My
+            // Bets), which isn't abuse, just more real usage.
   standardHeaders: true,
   legacyHeaders: false
 });
