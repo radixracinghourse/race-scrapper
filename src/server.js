@@ -421,6 +421,20 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 // selectors to target. Remove before going to production.
 
 // Pull the racecard once a day, early morning.
+// Safety net: restart the whole process once a day at a quiet hour
+// (4am UK — after racing ends, well before the 6am card fetch), so
+// any slow resource/process leak we haven't tracked down yet never
+// gets more than ~24h to accumulate (this is what caused Puppeteer
+// to start hitting EAGAIN/"Resource temporarily unavailable" after
+// several days of uptime). All state (todaysCard, raceHistory,
+// resultSubmitted, etc.) is persisted to Redis, and every bet/NFT
+// lives on-chain, so a restart here is invisible to users — Railway
+// brings the container back up automatically within seconds.
+cron.schedule("0 4 * * *", () => {
+  console.log("[maintenance] scheduled daily restart to clear any accumulated resource leaks");
+  process.exit(0);
+}, { timezone: "Europe/London" });
+
 cron.schedule("0 6 * * *", async () => {
   console.log("[cron] fetching today's card");
 

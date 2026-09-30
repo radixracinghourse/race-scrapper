@@ -65,7 +65,14 @@ async function getBrowser() {
               "--disable-dev-shm-usage",
               "--disable-gpu",
               "--single-process", // fewer OS processes per browser — critical on resource-constrained containers hitting EAGAIN on posix_spawn
-              "--no-zygote"
+              "--no-zygote",
+              // Chrome spawns a separate chrome_crashpad_handler
+              // process for crash reporting even with --single-process
+              // — this was the exact subprocess failing to spawn
+              // (EAGAIN) after days of uptime. We don't need crash
+              // reports; disabling it removes that subprocess entirely.
+              "--disable-crash-reporter",
+              "--disable-breakpad"
             ]
           });
         } finally {
