@@ -432,7 +432,13 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 // brings the container back up automatically within seconds.
 cron.schedule("0 4 * * *", () => {
   console.log("[maintenance] scheduled daily restart to clear any accumulated resource leaks");
-  process.exit(0);
+  // IMPORTANT: exit code must be non-zero. Railway (like most
+  // platforms) only auto-restarts a container on a FAILURE exit —
+  // exit(0) means "finished successfully, nothing more to do" and
+  // the container was left dead until a manual redeploy. Learned
+  // this the hard way: the service was down for ~7 hours after the
+  // very first scheduled run.
+  process.exit(1);
 }, { timezone: "Europe/London" });
 
 cron.schedule("0 6 * * *", async () => {
