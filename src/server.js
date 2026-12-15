@@ -2,202 +2,89 @@ import express from "express";
 import cors from "cors";
 import rateLimit from "express-rate-limit";
 import cron from "node-cron";
-import 'dotenv/config';
-import { fetchTodaysCard, fetchConfirmedResult, fetchRaceCard } from "./scraper.js";
-import { submitCreateRace, submitRaceResult, submitFinalize, waitForCommit } from "./oracle.js";
+import {
+  NETWORK_NAME, COMPONENT, ORACLE_ACCOUNT, EAGER_CREATE, AUTO_CANCEL_AFTER_HOURS,
+  ALLOWED_ORIGINS, UPSTASH_CONFIGURED
+} from "./config.js";
+import { fetchTodaysCard, fetchConfirmedResult, fetchRaceCard, fetchRaceResultRaw } from "./scraper.js";
+import {
+  submitCreateRaceAsync, getCreateRaceIdFromReceipt, getTxStatus, waitForCommit,
+  submitRaceResult, submitFinalize, submitCancelRace,
+  readRaces, readRace, getRacesKvStore, getOracleXrdBalance
+} from "./oracle.js";
 import { saveState, loadState } from "./persistence.js";
 
-const app = express();
-// Railway sits in front of us as a reverse proxy and adds
-// X-Forwarded-For. Trust exactly 1 hop (Railway's edge) so
-// express-rate-limit can safely read the real client IP instead of
-// throwing ERR_ERL_UNEXPECTED_X_FORWARDED_FOR. `true` would trust
-// every hop, which lets a client spoof its own IP via the header.
-app.set('trust proxy', 1);
-app.use(cors());
-app.use(express.json());
+process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
 
-// General limiter for the whole API — generous enough for normal
-// browsing, but stops naive scripted abuse.
+console.log(`[startup] network=${NETWORK_NAME} component=${COMPONENT} oracle=${ORACLE_ACCOUNT}`);
+if (!UPSTASH_CONFIGURED) {
+  console.warn("[startup] ⚠️  UPSTASH not configured — race state is lost on every restart. Set it before going live.");
+}
+
+const app = express();
+// Railway's edge adds X-Forwarded-For. Trust exactly 1 hop.
+app.set("trust proxy", 1);
+app.use(cors(ALLOWED_ORIGINS.length ? { origin: ALLOWED_ORIGINS } : {}));
+app.use(express.json({ limit: "32kb" }));
+
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 240, // 240 req/min per IP — raised from 60 since the frontend
-            // now legitimately fires many parallel reads per page
-            // load (winners ticker, per-race pool lookups in My
-            // Bets), which isn't abuse, just more real usage.
+  max: 240,
   standardHeaders: true,
   legacyHeaders: false
 });
 app.use("/api/", generalLimiter);
 
-
-// Stricter limiter specifically for endpoints that can trigger real
-// on-chain transactions (lazy race creation pays testnet XRD fees
-// from our oracle wallet) or spin up a Puppeteer page (costly).
+// For endpoints that may create an on-chain race (costs XRD) or open a
+// Puppeteer page (costs CPU/RAM).
 const expensiveLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 20, // 20 req/min per IP
+  max: 30,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many requests to this endpoint, please slow down." }
 });
 
+// ---------------------------------------------------------------
+// State
+// ---------------------------------------------------------------
 
-// In-memory cache the frontend reads from — avoids hitting the
-// scraper on every page load, and avoids exposing scraper internals
-// to the client.
 let todaysCard = [];
-let raceHistory = []; // accumulates past days' races so Results tab survives the 6am refresh
+let raceHistory = []; // last 7 days of meetings
 
-app.get("/api/races/today", (req, res) => {
-  res.json(todaysCard);
-});
-
-app.get("/api/races/history", (req, res) => {
-  res.json(raceHistory);
-});
-
-// Total volume across every race we've tracked on-chain (today +
-// archived). Queries each race's pool from the Gateway — fine for
-// occasional dashboard use, not called on every page load.
-app.get("/api/stats/total-volume", async (req, res) => {
-  try {
-    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
-    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
-    const gateway = GatewayApiClient.initialize({
-      networkId: NetworkId.Stokenet,
-      applicationName: "race-scraper",
-      basePath: process.env.RADIX_GATEWAY_URL
-    });
-
-    const allMeetings = [...todaysCard, ...raceHistory];
-    const onChainIds = [];
-    for (const m of allMeetings) {
-      for (const r of m.races) {
-        if (r.onChainRaceId) onChainIds.push(r.onChainRaceId);
-      }
-    }
-
-    let total = 0;
-    let raceCount = 0;
-    for (const id of onChainIds) {
-      try {
-        const result = await gateway.state.innerClient.keyValueStoreData({
-          stateKeyValueStoreDataRequest: {
-            key_value_store_address: KV_STORE_ADDRESS,
-            keys: [{ key_hex: sborU64KeyHex(id) }]
-          }
-        });
-        const entry = result.entries?.[0];
-        if (!entry) continue;
-        const fields = entry.value.programmatic_json.fields;
-        const pool = fields.find(f => f.field_name === "total_pool");
-        if (pool) {
-          total += parseFloat(pool.value);
-          raceCount++;
-        }
-      } catch {}
-    }
-
-    res.json({ totalVolume: total, raceCount });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Returns Racing Post's own result for a race directly (no on-chain
-// tracking required) — used by the Results tab so ALL finished
-// races show up, not just ones someone happened to open in-app.
-app.get("/api/races/:raceId/racing-post-result", async (req, res) => {
-  try {
-    const { fetchRaceResultRaw } = await import("./scraper.js");
-    const raw = await fetchRaceResultRaw(req.params.raceId, req.query.date);
-    if (!raw || raw.isResult !== true || !Array.isArray(raw.runners)) {
-      return res.json({ result: null });
-    }
-    const byPos = {};
-    for (const r of raw.runners) {
-      if (r.position === "1st") byPos[1] = parseInt(r.saddleCloth, 10);
-      if (r.position === "2nd") byPos[2] = parseInt(r.saddleCloth, 10);
-      if (r.position === "3rd") byPos[3] = parseInt(r.saddleCloth, 10);
-    }
-    if (!byPos[1] || !byPos[2] || !byPos[3]) return res.json({ result: null });
-    res.json({ result: { first: byPos[1], second: byPos[2], third: byPos[3] } });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Batched version of the above — takes many {raceId, date} pairs in
-// ONE request instead of the frontend firing up to 40 separate HTTP
-// calls (which was unreliable on weak mobile connections). Reuses
-// the same per-date cached results page under the hood.
-app.post("/api/races/racing-post-results-batch", async (req, res) => {
-  try {
-    const { fetchRaceResultRaw } = await import("./scraper.js");
-    const items = req.body?.races || [];
-    const results = await Promise.all(items.map(async ({ raceId, date }) => {
-      try {
-        const raw = await fetchRaceResultRaw(raceId, date);
-        if (!raw || raw.isResult !== true || !Array.isArray(raw.runners)) {
-          return { raceId, result: null };
-        }
-        const byPos = {};
-        for (const r of raw.runners) {
-          if (r.position === "1st") byPos[1] = parseInt(r.saddleCloth, 10);
-          if (r.position === "2nd") byPos[2] = parseInt(r.saddleCloth, 10);
-          if (r.position === "3rd") byPos[3] = parseInt(r.saddleCloth, 10);
-        }
-        if (!byPos[1] || !byPos[2] || !byPos[3]) return { raceId, result: null };
-        return { raceId, result: { first: byPos[1], second: byPos[2], third: byPos[3] } };
-      } catch {
-        return { raceId, result: null };
-      }
-    }));
-    res.json({ results });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Fetches full runner list for one race on demand — not pre-loaded
-// for every race at 6am (too many requests), only when the frontend
-// actually opens that race's card.
-const raceCardCache = new Map();
-// Reads live on-chain pool state for a race — total pool, stake
-// per horse, status, and (once finalized) the result. This IS the
-// source of truth for yield, not the scraped forecastOdds (which is
-// just informational context from Racing Post).
-// This MUST always match the live RaceMarket component's "races"
-// KeyValueStore internal address — it changes if the component is
-// ever redeployed/reinstantiated. A stale hardcoded value here was
-// the root cause of pool queries silently reading a completely
-// different (old/abandoned) KeyValueStore: closeTime, status, and
-// stakes all looked corrupted because we were reading leftover data
-// from a previous deployment, not the races we were actually
-// creating. Verify with:
-//   POST /state/entity/details {"addresses":["<COMPONENT>"]}
-// and check the "races" field's KeyValueStore address.
-const KV_STORE_ADDRESS = "internal_keyvaluestore_tdx_2_1kp64ynuyv79mslsv8jjyf7exwknp7t32jfut6wvlc7vq9k9fdmtjsl";
-
-function sborU64KeyHex(id) {
-  const buf = Buffer.alloc(8);
-  buf.writeBigUInt64LE(BigInt(id));
-  return "5c0a" + buf.toString("hex");
+function allMeetings() {
+  return [...todaysCard, ...raceHistory];
 }
 
-// Lazily creates the on-chain race the first time anyone asks for
-// its pool, instead of only relying on the 6am cron. Makes this
-// resilient to the server restarting mid-day (state persistence via
-// Railway Volume isn\'t set up yet) — worst case, a redeploy just
-// creates a fresh on-chain race, which is fine for testnet.
+function findRace(raceId, { includeHistory = false } = {}) {
+  const pool = includeHistory ? allMeetings() : todaysCard;
+  for (const meeting of pool) {
+    const found = meeting.races.find(r => String(r.raceId) === String(raceId));
+    if (found) return { meeting, race: found };
+  }
+  return null;
+}
 
-// Race times from Racing Post are UK local (Europe/London), not
-// UTC — treating them as literal UTC (what the code did before)
-// left betting open ~1 hour past the actual off-time during BST
-// (British Summer Time). This computes the correct UTC instant by
-// finding Europe/London's real UTC offset for that specific date
-// (handles BST/GMT automatically, no hardcoding).
+function persist() {
+  return saveState(todaysCard, raceHistory);
+}
+
+// One in-flight operation per key — stops two visitors opening the
+// same race at the same moment from creating it on-chain twice.
+const locks = new Map();
+function withLock(key, fn) {
+  if (locks.has(key)) return locks.get(key);
+  const p = (async () => {
+    try { return await fn(); } finally { locks.delete(key); }
+  })();
+  locks.set(key, p);
+  return p;
+}
+
+// ---------------------------------------------------------------
+// Time helpers — Racing Post times are UK local (Europe/London)
+// ---------------------------------------------------------------
+
 function londonOffsetMinutes(dateStr) {
   const refUTC = new Date(`${dateStr}T12:00:00Z`);
   const fmt = new Intl.DateTimeFormat("en-US", {
@@ -206,7 +93,7 @@ function londonOffsetMinutes(dateStr) {
     hour: "2-digit", minute: "2-digit", second: "2-digit"
   });
   const p = fmt.formatToParts(refUTC).reduce((acc, x) => { acc[x.type] = x.value; return acc; }, {});
-  const londonAsIfUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  const londonAsIfUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
   return (londonAsIfUTC - refUTC.getTime()) / 60000;
 }
 
@@ -214,398 +101,499 @@ function ukLocalTimeToUnixSeconds(dateStr, timeStr) {
   const offsetMin = londonOffsetMinutes(dateStr);
   const [y, m, d] = dateStr.split("-").map(Number);
   const [hh, mm] = timeStr.split(":").map(Number);
-  const utcMillis = Date.UTC(y, m - 1, d, hh, mm, 0) - offsetMin * 60000;
-  return Math.floor(utcMillis / 1000);
+  return Math.floor((Date.UTC(y, m - 1, d, hh, mm, 0) - offsetMin * 60000) / 1000);
 }
 
-async function ensureOnChainRace(scrapedRaceId) {
-  let match = null;
-  for (const meeting of todaysCard) {
-    const found = meeting.races.find(r => r.raceId === scrapedRaceId);
-    if (found) { match = found; break; }
-  }
-  if (!match) return null;
-  if (match.onChainRaceId) return match;
+const nowSec = () => Math.floor(Date.now() / 1000);
 
-  const closeTimeUnix = ukLocalTimeToUnixSeconds(match.date, match.time) - 60;
-  const nowUnix = Math.floor(Date.now() / 1000);
-  if (closeTimeUnix < nowUnix + 300) {
-    console.error(`[lazy] REFUSING to create race for ${match.raceId} (${match.date} ${match.time}): computed closeTimeUnix=${closeTimeUnix} is not safely in the future (now=${nowUnix}). Skipping on-chain creation.`);
-    return match;
-  }
-  // Runner count isn't the same as the actual declared saddle-cloth
-  // numbers when there are withdrawals (e.g. 9 runners but numbers
-  // 1-12 with gaps at 4/8/11) — using 1..N here caused submit_result
-  // to panic with "Unknown horse" once a withdrawn number won.
-  let horseNumbers;
-  try {
-    const { horses } = await fetchRaceCard(match.sourceUrl);
-    horseNumbers = horses.length > 0
-      ? horses.map(h => h.number)
-      : Array.from({ length: match.runners }, (_, i) => i + 1);
-  } catch (err) {
-    console.error(`[lazy] fetchRaceCard failed for ${match.raceId}, falling back to sequential horse numbers: ${err.message}`);
-    horseNumbers = Array.from({ length: match.runners }, (_, i) => i + 1);
-  }
+// ---------------------------------------------------------------
+// On-chain race creation
+// ---------------------------------------------------------------
 
-  const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
-  match.onChainRaceId = raceId;
-  await saveState(todaysCard, raceHistory);
-  console.log(`[lazy] created on-chain race ${raceId} for ${match.raceId} on demand`);
-  return match;
+async function getValidatedHorseNumbers(race) {
+  const { horses } = await fetchRaceCard(race.sourceUrl);
+  const numbers = (horses || []).map(h => h.number);
+  if (numbers.length < 2) throw new Error("fewer than 2 declared runners");
+  if (numbers.some(n => !Number.isInteger(n) || n < 1 || n > 255)) {
+    throw new Error("saddle-cloth numbers not published yet");
+  }
+  if (new Set(numbers).size !== numbers.length) throw new Error("duplicate saddle-cloth numbers");
+  return numbers;
 }
 
-app.get("/api/races/:raceId/pool", async (req, res) => {
+async function ensureOnChainRace(race) {
+  if (race.onChainRaceId) return race;
+  return withLock(`create:${race.raceId}`, async () => {
+    if (race.onChainRaceId) return race;
+
+    // Resume a creation that was submitted before (e.g. before a restart).
+    if (race.pendingCreateIntent) {
+      const st = await getTxStatus(race.pendingCreateIntent).catch(() => null);
+      if (st?.status === "CommittedSuccess") {
+        race.onChainRaceId = await getCreateRaceIdFromReceipt(race.pendingCreateIntent);
+        race.pendingCreateIntent = null;
+        await persist();
+        console.log(`[create] recovered on-chain race ${race.onChainRaceId} for ${race.raceId}`);
+        return race;
+      }
+      const ageMin = (Date.now() - (race.pendingCreateAt || 0)) / 60000;
+      if ((st?.status === "Pending" || st?.status === "Unknown" || !st) && ageMin < 60) {
+        return race; // still in flight — never submit a second one
+      }
+      race.pendingCreateIntent = null;
+    }
+
+    const closeTimeUnix = ukLocalTimeToUnixSeconds(race.date, race.time) - 60;
+    if (closeTimeUnix < nowSec() + 300) {
+      race.createBlockedReason = "too close to the off";
+      return race;
+    }
+
+    let horseNumbers;
+    try {
+      horseNumbers = await getValidatedHorseNumbers(race);
+    } catch (err) {
+      race.createBlockedReason = err.message;
+      console.warn(`[create] not opening ${race.raceId} yet: ${err.message}`);
+      return race;
+    }
+
+    const { intentHash } = await submitCreateRaceAsync(horseNumbers, closeTimeUnix);
+    race.pendingCreateIntent = intentHash;
+    race.pendingCreateAt = Date.now();
+    race.onChainHorses = horseNumbers;
+    race.createBlockedReason = null;
+    await persist();
+
+    const st = await waitForCommit(intentHash);
+    if (st.status !== "CommittedSuccess") {
+      race.pendingCreateIntent = null;
+      await persist();
+      throw new Error(`create_race ${intentHash} failed: ${st.status} ${st.error_message || ""}`);
+    }
+    race.onChainRaceId = await getCreateRaceIdFromReceipt(intentHash);
+    race.pendingCreateIntent = null;
+    await persist();
+    console.log(`[create] on-chain race ${race.onChainRaceId} for ${race.raceId} (${race.date} ${race.time})`);
+    return race;
+  });
+}
+
+// ---------------------------------------------------------------
+// API
+// ---------------------------------------------------------------
+
+app.get("/api/races/today", (req, res) => res.json(todaysCard));
+app.get("/api/races/history", (req, res) => res.json(raceHistory));
+
+function poolResponse(race, onchain) {
+  return {
+    onChainRaceId: race?.onChainRaceId ?? null,
+    totalPool: onchain.totalPool,
+    finalizedPool: onchain.finalizedPool,
+    refundPool: onchain.refundPool,
+    refundAll: onchain.refundAll,
+    horseStakes: onchain.horseStakes,
+    nonRunners: onchain.nonRunners,
+    status: onchain.status,
+    closeTime: onchain.closeTime,
+    serverTimeNow: nowSec(),
+    result: onchain.result
+  };
+}
+
+const NOT_TRACKED = (race) => ({
+  onChainRaceId: null, status: "NotTracked", totalPool: "0", finalizedPool: "0",
+  refundPool: "0", refundAll: false, horseStakes: {}, nonRunners: [], result: null,
+  closeTime: null, serverTimeNow: nowSec(), reason: race?.createBlockedReason || null
+});
+
+app.get("/api/races/:raceId/pool", expensiveLimiter, async (req, res) => {
   try {
-    let match;
-    if (req.query.noCreate === "true") {
-      // Results view uses this — must NOT lazily create a fresh
-      // on-chain race just to check status, or a long-finished race
-      // would misleadingly show as freshly "Open".
-      for (const meeting of [...todaysCard, ...raceHistory]) {
-        const found = meeting.races.find(r => r.raceId === req.params.raceId);
-        if (found) { match = found; break; }
-      }
-      if (!match || !match.onChainRaceId) {
-        return res.json({ status: "NotTracked", totalPool: "0", finalizedPool: "0", horseStakes: {}, result: null });
-      }
-    } else {
-      match = await ensureOnChainRace(req.params.raceId);
-    }
-    if (!match) return res.status(404).json({ error: "Race not found in today\'s card" });
+    const noCreate = req.query.noCreate === "true";
+    const found = findRace(req.params.raceId, { includeHistory: noCreate });
+    if (!found) return res.status(404).json({ error: "Race not found in today's card" });
+    const race = found.race;
 
-    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
-    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
-    const gateway = GatewayApiClient.initialize({
-      networkId: NetworkId.Stokenet,
-      applicationName: "race-scraper",
-      basePath: process.env.RADIX_GATEWAY_URL
-    });
+    if (!noCreate) await ensureOnChainRace(race);
+    if (!race.onChainRaceId) return res.json(NOT_TRACKED(race));
 
-    const result = await gateway.state.innerClient.keyValueStoreData({
-      stateKeyValueStoreDataRequest: {
-        key_value_store_address: KV_STORE_ADDRESS,
-        keys: [{ key_hex: sborU64KeyHex(match.onChainRaceId) }]
-      }
-    });
-
-    const entry = result.entries?.[0];
-    if (!entry) return res.status(404).json({ error: "Race not found on-chain yet, try again shortly" });
-
-    const fields = entry.value.programmatic_json.fields;
-    const get = (name) => fields.find(f => f.field_name === name);
-
-    const horseStakes = {};
-    for (const e of get("horse_stakes").entries) {
-      horseStakes[e.key.value] = e.value.value;
-    }
-
-    const statusField = get("status");
-    const resultField = get("result");
-    const result_ = resultField.variant_name === "Some"
-      ? resultField.fields[0].fields.map(f => f.value)
-      : null;
-
-    res.json({
-      onChainRaceId: match.onChainRaceId,
-      totalPool: get("total_pool").value,
-      finalizedPool: get("finalized_pool").value,
-      horseStakes,
-      status: statusField.variant_name,
-      closeTime: get("close_time").value,
-      serverTimeNow: Math.floor(Date.now() / 1000),
-      result: result_ ? { first: result_[0], second: result_[1], third: result_[2] } : null
-    });
+    const onchain = await readRace(race.onChainRaceId);
+    if (!onchain) return res.status(404).json({ error: "Race not found on-chain yet, try again shortly" });
+    res.json(poolResponse(race, onchain));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error("[api] pool error:", err.message);
+    res.status(500).json({ error: "Could not load pool right now" });
   }
 });
 
 app.get("/api/onchain/race/:onChainRaceId/pool", async (req, res) => {
   try {
-    const { GatewayApiClient } = await import("@radixdlt/babylon-gateway-api-sdk");
-    const { NetworkId } = await import("@radixdlt/radix-engine-toolkit");
-    const gateway = GatewayApiClient.initialize({
-      networkId: NetworkId.Stokenet,
-      applicationName: "race-scraper",
-      basePath: process.env.RADIX_GATEWAY_URL
-    });
-
-    const result = await gateway.state.innerClient.keyValueStoreData({
-      stateKeyValueStoreDataRequest: {
-        key_value_store_address: KV_STORE_ADDRESS,
-        keys: [{ key_hex: sborU64KeyHex(req.params.onChainRaceId) }]
-      }
-    });
-
-    const entry = result.entries?.[0];
-    if (!entry) return res.status(404).json({ error: "Race not found on-chain" });
-
-    const fields = entry.value.programmatic_json.fields;
-    const get = (name) => fields.find(f => f.field_name === name);
-
-    const horseStakes = {};
-    for (const e of get("horse_stakes").entries) {
-      horseStakes[e.key.value] = e.value.value;
-    }
-
-    const statusField = get("status");
-    const resultField = get("result");
-    const result_ = resultField.variant_name === "Some"
-      ? resultField.fields[0].fields.map(f => f.value)
-      : null;
-
-    res.json({
-      totalPool: get("total_pool").value,
-      finalizedPool: get("finalized_pool").value,
-      horseStakes,
-      status: statusField.variant_name,
-      result: result_ ? { first: result_[0], second: result_[1], third: result_[2] } : null
-    });
+    if (!/^\d+$/.test(req.params.onChainRaceId)) return res.status(400).json({ error: "Bad race id" });
+    const onchain = await readRace(req.params.onChainRaceId);
+    if (!onchain) return res.status(404).json({ error: "Race not found on-chain" });
+    res.json(poolResponse({ onChainRaceId: req.params.onChainRaceId }, onchain));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error("[api] onchain pool error:", err.message);
+    res.status(500).json({ error: "Could not load pool right now" });
   }
 });
 
-app.get("/api/races/:raceId/card", async (req, res) => {
-  const { raceId } = req.params;
-  let match = null;
-  for (const meeting of todaysCard) {
-    const found = meeting.races.find(r => r.raceId === raceId);
-    if (found) { match = found; break; }
-  }
-  if (!match) return res.status(404).json({ error: "Race not found in today\'s card" });
-
-  if (raceCardCache.has(raceId)) {
-    return res.json(raceCardCache.get(raceId));
-  }
-
+// Batched on-chain lookups for "My Bets" (one request instead of N).
+app.post("/api/onchain/races", async (req, res) => {
   try {
-    const card = await fetchRaceCard(match.sourceUrl);
-    raceCardCache.set(raceId, card);
+    const ids = (req.body?.ids || []).map(String).filter(id => /^\d+$/.test(id)).slice(0, 100);
+    const races = await readRaces(ids);
+    const out = {};
+    for (const [id, r] of Object.entries(races)) out[id] = poolResponse({ onChainRaceId: id }, r);
+    res.json(out);
+  } catch (err) {
+    console.error("[api] onchain batch error:", err.message);
+    res.status(500).json({ error: "Could not load races right now" });
+  }
+});
+
+let volumeCache = { data: null, at: 0 };
+app.get("/api/stats/total-volume", async (req, res) => {
+  try {
+    if (volumeCache.data && Date.now() - volumeCache.at < 60000) return res.json(volumeCache.data);
+    const ids = [];
+    for (const m of allMeetings()) for (const r of m.races) if (r.onChainRaceId) ids.push(r.onChainRaceId);
+    const races = await readRaces(ids);
+    let total = 0, raceCount = 0;
+    for (const r of Object.values(races)) {
+      const v = parseFloat(r.totalPool);
+      if (v > 0) { total += v; raceCount++; }
+    }
+    volumeCache = { data: { totalVolume: total, raceCount }, at: Date.now() };
+    res.json(volumeCache.data);
+  } catch (err) {
+    console.error("[api] volume error:", err.message);
+    res.status(500).json({ error: "Could not load volume" });
+  }
+});
+
+function rpResultFromRaw(raw) {
+  if (!raw || raw.isResult !== true || !Array.isArray(raw.runners)) return null;
+  const byPos = {};
+  for (const r of raw.runners) {
+    if (r.position === "1st") byPos[1] = parseInt(r.saddleCloth, 10);
+    if (r.position === "2nd") byPos[2] = parseInt(r.saddleCloth, 10);
+    if (r.position === "3rd") byPos[3] = parseInt(r.saddleCloth, 10);
+  }
+  if (!byPos[1] || !byPos[2] || !byPos[3]) return null;
+  return { first: byPos[1], second: byPos[2], third: byPos[3] };
+}
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+app.get("/api/races/:raceId/racing-post-result", expensiveLimiter, async (req, res) => {
+  try {
+    if (!DATE_RE.test(req.query.date || "")) return res.status(400).json({ error: "Bad date" });
+    const raw = await fetchRaceResultRaw(req.params.raceId, req.query.date);
+    res.json({ result: rpResultFromRaw(raw) });
+  } catch (err) {
+    res.status(500).json({ error: "Could not load result" });
+  }
+});
+
+app.post("/api/races/racing-post-results-batch", expensiveLimiter, async (req, res) => {
+  try {
+    const items = (req.body?.races || [])
+      .filter(r => r && r.raceId && DATE_RE.test(r.date || ""))
+      .slice(0, 40);
+    // Only dates we actually track — stops random dates triggering scrapes.
+    const knownDates = new Set();
+    for (const m of allMeetings()) for (const r of m.races) knownDates.add(r.date);
+    const results = await Promise.all(items.map(async ({ raceId, date }) => {
+      if (!knownDates.has(date)) return { raceId, result: null };
+      try {
+        return { raceId, result: rpResultFromRaw(await fetchRaceResultRaw(raceId, date)) };
+      } catch {
+        return { raceId, result: null };
+      }
+    }));
+    res.json({ results });
+  } catch (err) {
+    res.status(500).json({ error: "Could not load results" });
+  }
+});
+
+const raceCardCache = new Map();
+app.get("/api/races/:raceId/card", expensiveLimiter, async (req, res) => {
+  const found = findRace(req.params.raceId);
+  if (!found) return res.status(404).json({ error: "Race not found in today's card" });
+  const { raceId } = req.params;
+  const cached = raceCardCache.get(raceId);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return res.json(cached.data);
+  try {
+    const card = await fetchRaceCard(found.race.sourceUrl);
+    raceCardCache.set(raceId, { data: card, at: Date.now() });
     res.json(card);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Could not load runners" });
   }
+});
+
+let statusCache = { data: null, at: 0 };
+app.get("/api/status", async (req, res) => {
+  if (statusCache.data && Date.now() - statusCache.at < 30000) return res.json(statusCache.data);
+  let oracleXrd = null;
+  try { oracleXrd = await getOracleXrdBalance(); } catch {}
+  statusCache = {
+    data: {
+      network: NETWORK_NAME,
+      component: COMPONENT,
+      oracleAccount: ORACLE_ACCOUNT,
+      oracleXrd,
+      persistence: UPSTASH_CONFIGURED ? "upstash" : "memory-only",
+      meetingsToday: todaysCard.length,
+      lastResultTick,
+      lastFinalizeTick
+    },
+    at: Date.now()
+  };
+  res.json(statusCache.data);
 });
 
 app.get("/health", (req, res) => res.json({ ok: true }));
 
+// ---------------------------------------------------------------
+// Scheduled jobs
+// ---------------------------------------------------------------
 
-
-
-// TEMPORARY — verify create_race works on the freshly reset Stokenet ledger
-
-// TEMPORARY — for researching a second results source. Remove after use.
-
-// TEMPORARY — inspect component entity details to find the internal
-// KeyValueStore address backing the `races` field, so we can query
-// pool state directly. Remove after use.
-
-
-// TEMPORARY — inspect raw HTML of a specific race page to build
-// fetchRaceCard(). Remove after use.
-
-
-// TEMPORARY debug route — manually trigger one create_race submission
-// without waiting for the 6am cron. Remove before production.
-
-
-
-
-
-
-
-
-// TEMPORARY debug route — dumps raw HTML so we can see the real
-// selectors to target. Remove before going to production.
-
-// Pull the racecard once a day, early morning.
-// Safety net: restart the whole process once a day at a quiet hour
-// (4am UK — after racing ends, well before the 6am card fetch), so
-// any slow resource/process leak we haven't tracked down yet never
-// gets more than ~24h to accumulate (this is what caused Puppeteer
-// to start hitting EAGAIN/"Resource temporarily unavailable" after
-// several days of uptime). All state (todaysCard, raceHistory,
-// resultSubmitted, etc.) is persisted to Redis, and every bet/NFT
-// lives on-chain, so a restart here is invisible to users — Railway
-// brings the container back up automatically within seconds.
+// Daily restart (4am UK) clears slow Puppeteer leaks. Non-zero exit so
+// Railway always restarts the container (railway.json also sets
+// restartPolicyType ALWAYS).
 cron.schedule("0 4 * * *", () => {
-  console.log("[maintenance] scheduled daily restart to clear any accumulated resource leaks");
-  // IMPORTANT: exit code must be non-zero. Railway (like most
-  // platforms) only auto-restarts a container on a FAILURE exit —
-  // exit(0) means "finished successfully, nothing more to do" and
-  // the container was left dead until a manual redeploy. Learned
-  // this the hard way: the service was down for ~7 hours after the
-  // very first scheduled run.
+  console.log("[maintenance] scheduled daily restart");
   process.exit(1);
 }, { timezone: "Europe/London" });
 
-cron.schedule("0 6 * * *", async () => {
-  console.log("[cron] fetching today's card");
-
-  // Fetch the replacement card FIRST, before touching anything. If
-  // this throws or comes back empty, bail out completely: keep
-  // yesterday's card untouched in memory and DON'T persist anything,
-  // so a bad fetch can never overwrite good saved state with a
-  // date-tagged-as-today-but-actually-stale payload (that silently
-  // passed the startup staleness check and caused today's outage).
+async function refreshTodaysCard() {
   let newCard;
   try {
     newCard = await fetchTodaysCard();
   } catch (err) {
-    console.error(`[cron] FAILED to fetch today's card — keeping yesterday's card untouched in memory, will retry same time tomorrow:`, err.message);
+    console.error("[card] FAILED to fetch today's card — keeping previous card:", err.message);
     return;
   }
   if (!newCard || newCard.length === 0) {
-    console.error("[cron] fetchTodaysCard returned no meetings — keeping yesterday's card untouched, not archiving/overwriting.");
+    console.error("[card] no meetings returned — keeping previous card");
     return;
   }
-
-  // Archive yesterday's meetings only now that we know we have a
-  // real replacement, capped to the last 7 days so this doesn't
-  // grow unbounded in memory.
-  if (todaysCard.length > 0) {
+  const oldDate = todaysCard[0]?.races?.[0]?.date;
+  const newDate = newCard[0]?.races?.[0]?.date;
+  if (todaysCard.length > 0 && oldDate !== newDate) {
     raceHistory.push(...todaysCard);
-    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    raceHistory = raceHistory.filter(m =>
-      m.races.some(r => new Date(`${r.date}T00:00:00Z`).getTime() >= cutoff)
-    );
+  } else if (todaysCard.length > 0) {
+    // Same day re-fetch: keep the existing race objects (they carry
+    // on-chain ids and settlement state) and only refresh scraped data.
+    const old = new Map();
+    for (const m of todaysCard) for (const r of m.races) old.set(String(r.raceId), r);
+    for (const m of newCard) {
+      m.races = m.races.map(r => {
+        const prev = old.get(String(r.raceId));
+        if (!prev) return r;
+        old.delete(String(r.raceId));
+        return Object.assign(prev, r);
+      });
+    }
+    // Races that vanished from the new card but are on-chain must not
+    // be forgotten — park them in history so they still settle.
+    const orphans = [...old.values()].filter(r => r.onChainRaceId);
+    if (orphans.length) raceHistory.push({ course: "Earlier card", races: orphans });
   }
-
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  raceHistory = raceHistory.filter(m => m.races.some(r => new Date(`${r.date}T00:00:00Z`).getTime() >= cutoff));
   todaysCard = newCard;
+  await persist();
+  console.log(`[card] loaded ${todaysCard.length} meetings`);
 
-  for (const meeting of todaysCard) {
-    for (const race of meeting.races) {
-      // Racing Post's overview page can take minutes to fully iterate
-      // (150+ races, ~5-7s each due to Puppeteer). If a user opens a
-      // race's /pool page during that window, the lazy path
-      // (ensureOnChainRace) can create it on-chain first. Without this
-      // check, this loop would unconditionally create it AGAIN here,
-      // producing two on-chain races for the same real-world race and
-      // opening a window for the two concurrent creations to race
-      // against each other. Skip anything the lazy path already beat
-      // us to.
-      if (race.onChainRaceId) continue;
-
-      try {
-        // close_time = race off-time minus a small buffer, so betting
-        // locks slightly before the horses actually go.
-        const closeTimeUnix = ukLocalTimeToUnixSeconds(race.date, race.time) - 60;
-        const nowUnix = Math.floor(Date.now() / 1000);
-        if (closeTimeUnix < nowUnix + 300) {
-          console.error(`[cron] REFUSING to create race for ${meeting.course} ${race.time} (${race.date}): computed closeTimeUnix=${closeTimeUnix} is not safely in the future (now=${nowUnix}). Skipping.`);
-          continue;
-        }
-
-        // Runner count isn't the same as the actual declared
-        // saddle-cloth numbers when there are withdrawals — using
-        // 1..N caused submit_result to panic with "Unknown horse"
-        // once a withdrawn number ended up placed.
-        let horseNumbers;
-        try {
-          const { horses } = await fetchRaceCard(race.sourceUrl);
-          horseNumbers = horses.length > 0
-            ? horses.map(h => h.number)
-            : Array.from({ length: race.runners }, (_, i) => i + 1);
-        } catch (err) {
-          console.error(`[cron] fetchRaceCard failed for ${race.raceId}, falling back to sequential horse numbers: ${err.message}`);
-          horseNumbers = Array.from({ length: race.runners }, (_, i) => i + 1);
-        }
-
-        const raceId = await submitCreateRace(horseNumbers, closeTimeUnix);
-        race.onChainRaceId = raceId;
-        console.log(`[cron] created race ${raceId} for ${meeting.course} ${race.time}`);
-      } catch (err) {
-        console.error(`[cron] failed to create race for ${meeting.course} ${race.time}:`, err.message);
+  if (EAGER_CREATE) {
+    for (const meeting of todaysCard) {
+      for (const race of meeting.races) {
+        try { await ensureOnChainRace(race); }
+        catch (err) { console.error(`[card] create failed for ${meeting.course} ${race.time}:`, err.message); }
       }
     }
   }
-  await saveState(todaysCard, raceHistory);
-}, { timezone: "Europe/London" });
+}
 
-// Poll for results every 30s. In production this should only poll
-// races whose scheduled off-time has just passed, not everything.
-cron.schedule("*/30 * * * * *", async () => {
-  for (const meeting of todaysCard) {
+cron.schedule("0 6 * * *", () => refreshTodaysCard(), { timezone: "Europe/London" });
+
+// Races that still need work (result / finalize / cancel), across
+// today AND history — a late evening race must still settle after the
+// 6am card rollover moves it into history.
+function unsettledRaces() {
+  const out = [];
+  for (const meeting of allMeetings()) {
     for (const race of meeting.races) {
-      if (!race.onChainRaceId || race.resultSubmitted || race.resultSubmitFailed) continue;
+      if (race.onChainRaceId && !race.finalized && !race.cancelled && !race.noBets) {
+        out.push({ meeting, race });
+      }
+    }
+  }
+  return out;
+}
+
+function syncFromChain(race, onchain) {
+  if (!onchain) return;
+  if (onchain.status === "Finalized") race.finalized = true;
+  if (onchain.status === "Cancelled") race.cancelled = true;
+  if (onchain.status === "ResultSubmitted" && !race.resultSubmitted) {
+    race.resultSubmitted = true;
+    race.resultSubmittedAt = race.resultSubmittedAt || Date.now();
+  }
+}
+
+async function cancelRace(meeting, race, reason) {
+  try {
+    await submitCancelRace(race.onChainRaceId);
+    race.cancelled = true;
+    race.cancelReason = reason;
+    console.warn(`[cancel] race ${race.onChainRaceId} (${meeting.course} ${race.time}) cancelled: ${reason} — bettors can claim refunds`);
+  } catch (err) {
+    console.error(`[cancel] FAILED for race ${race.onChainRaceId}:`, err.message);
+    const onchain = await readRace(race.onChainRaceId).catch(() => null);
+    syncFromChain(race, onchain);
+  }
+  await persist();
+}
+
+let lastResultTick = null;
+let resultTickRunning = false;
+
+cron.schedule("*/30 * * * * *", async () => {
+  if (resultTickRunning) return; // never overlap — prevents double submissions
+  resultTickRunning = true;
+  try {
+    const pending = unsettledRaces().filter(({ race }) => !race.resultSubmitted);
+    if (pending.length === 0) return;
+    const onchainMap = await readRaces(pending.map(p => p.race.onChainRaceId));
+
+    for (const { meeting, race } of pending) {
+      const offTime = ukLocalTimeToUnixSeconds(race.date, race.time);
+      if (nowSec() < offTime + 60) continue; // not off yet
+
+      const onchain = onchainMap[String(race.onChainRaceId)];
+      syncFromChain(race, onchain);
+      if (race.finalized || race.cancelled || race.resultSubmitted) { await persist(); continue; }
+
+      // No bets → nothing to settle, don't spend fees on it.
+      if (onchain && parseFloat(onchain.totalPool) === 0) {
+        race.noBets = true;
+        await persist();
+        continue;
+      }
+
+      if (race.resultSubmitFailed) {
+        await cancelRace(meeting, race, `result rejected on-chain: ${race.resultSubmitError || ""}`);
+        continue;
+      }
+      if (nowSec() > offTime + AUTO_CANCEL_AFTER_HOURS * 3600) {
+        await cancelRace(meeting, race, `no confirmed result ${AUTO_CANCEL_AFTER_HOURS}h after the off`);
+        continue;
+      }
 
       try {
         if (!race.resultFirstSeenAt) {
-          const rpCheck = await fetchConfirmedResult(race.raceId, race.date, null, null);
-          if (rpCheck) race.resultFirstSeenAt = Date.now();
+          const rpOnly = rpResultFromRaw(await fetchRaceResultRaw(race.raceId, race.date));
+          if (rpOnly) race.resultFirstSeenAt = Date.now();
         }
         const result = await fetchConfirmedResult(race.raceId, race.date, meeting.course, race.time, race.resultFirstSeenAt);
-        if (!result) continue; // not finished yet, sources disagree, or still waiting for cross-check
+        if (!result) continue;
 
-        console.log(`[cron] result found for ${meeting.course} ${race.time}:`, result);
-        await submitRaceResult(race.onChainRaceId, result.first, result.second, result.third);
+        // Only non-runners that were actually registered on-chain.
+        const registered = new Set(onchain?.horses || race.onChainHorses || []);
+        const nonRunners = (result.nonRunners || []).filter(n => registered.has(n));
+
+        console.log(`[result] ${meeting.course} ${race.time}:`, result);
+        await submitRaceResult(race.onChainRaceId, result.first, result.second, result.third, nonRunners);
         race.resultSubmitted = true;
         race.resultSubmittedAt = Date.now();
-        console.log(`[cron] submitted result for on-chain race ${race.onChainRaceId}`);
-        await saveState(todaysCard, raceHistory);
+        race.submittedResult = { ...result, nonRunners };
+        await persist();
       } catch (err) {
-        // The contract commits-but-rejects (e.g. "Unknown horse") when
-        // the race was registered with wrong horse numbers — retrying
-        // that every 30s forever just burns oracle gas for nothing.
-        // Stop polling this race and flag it for manual review
-        // (cancel_race / rescue_orphaned_pool) instead of network
-        // errors (Puppeteer/Connection closed etc.), which SHOULD
-        // keep retrying.
-        if (err.message && err.message.includes("committed with status CommittedFailure")) {
-          console.error(`[cron] result submission for ${meeting.course} ${race.time} REJECTED on-chain (${err.message}) — marking resultSubmitFailed, will stop retrying. Needs manual review.`);
+        if (err.message && err.message.includes("CommittedFailure")) {
+          console.error(`[result] REJECTED on-chain for ${meeting.course} ${race.time}: ${err.message}`);
           race.resultSubmitFailed = true;
-          await saveState(todaysCard, raceHistory);
+          race.resultSubmitError = err.message.slice(0, 300);
+          await persist();
           continue;
         }
-        console.error(`[cron] failed processing result for ${meeting.course} ${race.time}:`, err.message);
+        console.error(`[result] failed for ${meeting.course} ${race.time}:`, err.message);
       }
     }
+  } catch (err) {
+    console.error("[result] tick failed:", err.message);
+  } finally {
+    lastResultTick = new Date().toISOString();
+    resultTickRunning = false;
   }
 });
 
-// Separate pass: finalize races whose dispute window has elapsed.
-// Runs less often than result-polling since it's not time-sensitive
-// the same way (a few minutes' delay before claims open is fine).
-cron.schedule("*/2 * * * *", async () => {
-  const DISPUTE_WINDOW_MS = 10 * 60 * 1000;
-  for (const meeting of todaysCard) {
-    for (const race of meeting.races) {
-      if (!race.resultSubmitted || race.finalized || race.resultSubmitFailed) continue;
-      if (Date.now() - race.resultSubmittedAt < DISPUTE_WINDOW_MS) continue;
+let lastFinalizeTick = null;
+let finalizeTickRunning = false;
+const DISPUTE_WINDOW_MS = 10 * 60 * 1000;
 
+cron.schedule("*/2 * * * *", async () => {
+  if (finalizeTickRunning) return;
+  finalizeTickRunning = true;
+  try {
+    const ready = unsettledRaces().filter(({ race }) =>
+      race.resultSubmitted && Date.now() - (race.resultSubmittedAt || 0) >= DISPUTE_WINDOW_MS + 30000
+    );
+    for (const { meeting, race } of ready) {
       try {
         await submitFinalize(race.onChainRaceId);
         race.finalized = true;
-        console.log(`[cron] finalized on-chain race ${race.onChainRaceId}`);
-        await saveState(todaysCard, raceHistory);
+        console.log(`[finalize] race ${race.onChainRaceId} (${meeting.course} ${race.time}) finalized`);
       } catch (err) {
-        console.error(`[cron] failed finalizing race ${race.onChainRaceId}:`, err.message);
+        console.error(`[finalize] failed for race ${race.onChainRaceId}:`, err.message);
+        const onchain = await readRace(race.onChainRaceId).catch(() => null);
+        syncFromChain(race, onchain);
       }
+      await persist();
     }
+  } catch (err) {
+    console.error("[finalize] tick failed:", err.message);
+  } finally {
+    lastFinalizeTick = new Date().toISOString();
+    finalizeTickRunning = false;
   }
 });
 
-// Fetch once immediately on boot, don't wait for the 6am cron —
-// otherwise the API stays empty until the next scheduled run.
+// Hourly oracle balance check — the server pays every fee.
+cron.schedule("15 * * * *", async () => {
+  try {
+    const bal = await getOracleXrdBalance();
+    if (bal < 100) console.warn(`[balance] ⚠️  oracle account low on XRD: ${bal.toFixed(2)} — top it up!`);
+    else console.log(`[balance] oracle XRD: ${bal.toFixed(2)}`);
+  } catch (err) {
+    console.error("[balance] check failed:", err.message);
+  }
+});
+
+// ---------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------
+
 (async () => {
+  try {
+    await getRacesKvStore();
+  } catch (err) {
+    console.error("[startup] could not discover races KeyValueStore (is the component address right?):", err.message);
+  }
   const resumed = await loadState();
   raceHistory = resumed.raceHistory || [];
   if (resumed.todaysCard) {
     todaysCard = resumed.todaysCard;
-    console.log(`[startup] resumed ${todaysCard.length} meetings + ${raceHistory.length} archived from saved state`);
+    console.log(`[startup] resumed ${todaysCard.length} meetings + ${raceHistory.length} archived`);
     return;
   }
-
   console.log("[startup] fetching today's card");
-  try {
-    todaysCard = await fetchTodaysCard();
-    console.log(`[startup] loaded ${todaysCard.length} meetings`);
-    await saveState(todaysCard, raceHistory);
-  } catch (err) {
-    console.error("[startup] fetchTodaysCard failed:", err.message);
-  }
+  await refreshTodaysCard();
 })();
 
 const port = process.env.PORT || 3000;

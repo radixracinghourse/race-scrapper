@@ -241,12 +241,13 @@ export async function fetchRaceCard(sourceUrl) {
 
   const horses = raceObj.runners
     .filter(r => !r.nonRunner)
-    .map((r, idx) => ({
-      // startNumber is sometimes null on early/antepost racecards
-      // before saddle cloth numbers are drawn — fall back to array
-      // position so number is never undefined (that broke horse
-      // selection and produced invalid on-chain manifests).
-      number: r.startNumber ?? (idx + 1),
+    .map((r) => ({
+      // startNumber is null on early/antepost racecards before saddle
+      // cloth numbers are drawn. Never guess it from array position —
+      // a guessed number can point bets at the wrong horse. The
+      // server refuses to open a race on-chain until every runner has
+      // a real number.
+      number: Number.isInteger(Number(r.startNumber)) && r.startNumber !== null ? Number(r.startNumber) : null,
       name: r.horseName,
       jockey: r.jockeyName,
       trainer: r.trainerName,
@@ -254,7 +255,7 @@ export async function fetchRaceCard(sourceUrl) {
       silkImageUrl: r.silkImage || null,
       forecastOdds: r.forecastOddsValue ?? null
     }))
-    .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+    .sort((a, b) => (a.number ?? 999) - (b.number ?? 999));
 
   return { horses };
 }
@@ -347,7 +348,21 @@ function parseRaceResult(raceObj) {
   }
 
   if (!byPosition[1] || !byPosition[2] || !byPosition[3]) return null;
-  return { first: byPosition[1], second: byPosition[2], third: byPosition[3] };
+  // Dead heats / duplicate numbers can't be settled automatically —
+  // return null so the race is never submitted wrong (it gets
+  // auto-cancelled and refunded instead).
+  if (new Set([byPosition[1], byPosition[2], byPosition[3]]).size !== 3) return null;
+
+  // Only horses EXPLICITLY flagged as non-runners are refunded. A
+  // horse merely missing from the list is NOT treated as a non-runner.
+  const nonRunners = [];
+  for (const r of runners) {
+    const flagged = r.nonRunner === true || r.isNonRunner === true ||
+      /^(NR|N\/R|WD)$/i.test(String(r.position || "").trim());
+    const num = parseInt(r.saddleCloth, 10);
+    if (flagged && Number.isInteger(num)) nonRunners.push(num);
+  }
+  return { first: byPosition[1], second: byPosition[2], third: byPosition[3], nonRunners };
 }
 
 // Second independent source (Sporting Life), used to cross-check
@@ -357,7 +372,17 @@ function parseRaceResult(raceObj) {
 // non-winning favourite sometimes gets bumped to
 // unplaced_favourite[] instead — checked as a fallback for the
 // missing 3rd place).
+let slCache = { data: null, fetchedAt: 0 };
+const SL_CACHE_TTL_MS = 60 * 1000;
+
 async function fetchSportingLifeResults() {
+  if (slCache.data && Date.now() - slCache.fetchedAt < SL_CACHE_TTL_MS) return slCache.data;
+  const data = await fetchSportingLifeResultsUncached();
+  slCache = { data, fetchedAt: Date.now() };
+  return data;
+}
+
+async function fetchSportingLifeResultsUncached() {
   const html = await fetchHtml("https://www.sportinglife.com/racing/fast-results");
   const idx = html.indexOf('"fastResults":[');
   if (idx === -1) return [];

@@ -7,12 +7,17 @@
 const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 
-const STATE_KEY = "race-scraper:todays-card";
+// Scoped per network + component: a new deployment never inherits
+// on-chain race ids from an old contract (e.g. stokenet -> mainnet).
+const STATE_KEY = `race-scraper:${process.env.RADIX_NETWORK || "stokenet"}:${process.env.RACE_MARKET_COMPONENT || "none"}:state`;
 
+// Commands are sent as a JSON body (not in the URL path) — the saved
+// state can be hundreds of KB, far beyond safe URL lengths.
 async function upstashCommand(...args) {
-  const path = args.map(a => encodeURIComponent(a)).join("/");
-  const res = await fetch(`${UPSTASH_URL}/${path}`, {
-    headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
+  const res = await fetch(UPSTASH_URL, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify(args)
   });
   if (!res.ok) throw new Error(`Upstash error ${res.status}: ${await res.text()}`);
   const data = await res.json();
@@ -51,13 +56,19 @@ export async function loadState() {
     if (!raw) return { todaysCard: null, raceHistory: [] };
     const payload = JSON.parse(raw);
     const today = new Date().toISOString().slice(0, 10);
-    const todaysCard = payload.date === today ? payload.todaysCard : null;
-    if (payload.date !== today) {
-      console.log(`[persistence] saved todaysCard is from ${payload.date}, not today (${today}) — ignoring`);
-    } else {
+    const raceHistory = payload.raceHistory || [];
+    const cardDate = payload.todaysCard?.[0]?.races?.[0]?.date || payload.date;
+    if (cardDate === today) {
       console.log(`[persistence] resumed state saved at ${payload.savedAt}`);
+      return { todaysCard: payload.todaysCard, raceHistory };
     }
-    return { todaysCard, raceHistory: payload.raceHistory || [] };
+    // An older card must NOT be dropped: its races may still need a
+    // result / finalize / refund. Move it into history instead.
+    if (Array.isArray(payload.todaysCard) && payload.todaysCard.length) {
+      console.log(`[persistence] saved card is from ${cardDate}, moving it to history`);
+      raceHistory.push(...payload.todaysCard);
+    }
+    return { todaysCard: null, raceHistory };
   } catch (err) {
     console.error("[persistence] failed to load state:", err.message);
     return { todaysCard: null, raceHistory: [] };

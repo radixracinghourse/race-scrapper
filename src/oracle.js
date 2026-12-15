@@ -1,238 +1,340 @@
-// oracle.js — builds, signs, and submits transactions to Radix
-// Stokenet using the Radix Engine Toolkit + Gateway API SDK.
-//
-// NOTE: this is written against radix-engine-toolkit ^1.x and
-// babylon-gateway-api-sdk ^1.x API shapes. Package APIs do shift
-// between versions — if you hit a "not a function" error after
-// npm install pins a different minor version, paste the error here
-// and we'll adjust the specific call, not the whole file.
+// oracle.js — builds, signs and submits transactions to Radix, and
+// reads race state back from the ledger. Network (mainnet/stokenet)
+// and every address come from config.js.
 
-import 'dotenv/config';
 import {
   PrivateKey,
   PublicKey,
   TransactionBuilder,
-  NetworkId,
   RadixEngineToolkit
 } from "@radixdlt/radix-engine-toolkit";
 import { GatewayApiClient } from "@radixdlt/babylon-gateway-api-sdk";
+import {
+  NETWORK_ID, GATEWAY_URL, COMPONENT, ORACLE_ACCOUNT, OPERATOR_BADGE,
+  ORACLE_BADGE, TOTE_RESOURCE, ORACLE_PRIVATE_KEY_HEX, LOCK_FEE,
+  KV_STORE_ADDRESS_OVERRIDE
+} from "./config.js";
 
-const COMPONENT = process.env.RACE_MARKET_COMPONENT;
-const ORACLE_ACCOUNT = process.env.ORACLE_ACCOUNT;
-const ORACLE_BADGE = process.env.ORACLE_BADGE;
-const ORACLE_PRIVATE_KEY_HEX = process.env.ORACLE_PRIVATE_KEY;
-const GATEWAY_URL = process.env.RADIX_GATEWAY_URL || "https://stokenet.radixdlt.com";
-
-const gateway = GatewayApiClient.initialize({
-  networkId: NetworkId.Stokenet,
-  applicationName: "race-market-oracle",
+export const gateway = GatewayApiClient.initialize({
+  networkId: NETWORK_ID,
+  applicationName: "radix-arena-oracle",
   basePath: GATEWAY_URL
 });
 
-function getOraclePrivateKey() {
-  return new PrivateKey.Ed25519(ORACLE_PRIVATE_KEY_HEX);
-}
+const privateKey = new PrivateKey.Ed25519(ORACLE_PRIVATE_KEY_HEX);
 
-function buildSubmitResultManifestString(raceId, first, second, third) {
-  return `
-CALL_METHOD
+// ---------------------------------------------------------------
+// Manifests
+// ---------------------------------------------------------------
+
+function lockFee() {
+  return `CALL_METHOD
     Address("${ORACLE_ACCOUNT}")
     "lock_fee"
-    Decimal("10")
-;
-CALL_METHOD
+    Decimal("${LOCK_FEE}")
+;`;
+}
+
+function proof(badge) {
+  return `CALL_METHOD
     Address("${ORACLE_ACCOUNT}")
     "create_proof_of_amount"
-    Address("${ORACLE_BADGE}")
+    Address("${badge}")
     Decimal("1")
-;
-CALL_METHOD
-    Address("${COMPONENT}")
-    "submit_result"
-    ${raceId}u64
-    ${first}u8
-    ${second}u8
-    ${third}u8
-;
-CALL_METHOD
+;`;
+}
+
+function depositRest() {
+  return `CALL_METHOD
     Address("${ORACLE_ACCOUNT}")
     "deposit_batch"
     Expression("ENTIRE_WORKTOP")
-;`.trim();
+;`;
 }
 
-function buildFinalizeManifestString(raceId) {
-  return `
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "lock_fee"
-    Decimal("10")
-;
-CALL_METHOD
-    Address("${COMPONENT}")
-    "finalize"
-    ${raceId}u64
-;`.trim();
+function u8(n) {
+  const v = Number(n);
+  if (!Number.isInteger(v) || v < 0 || v > 255) throw new Error(`Invalid u8: ${n}`);
+  return `${v}u8`;
 }
 
-const OWNER_BADGE = process.env.RACE_MARKET_OWNER_BADGE;
-const TOTE_RESOURCE = process.env.TOTE_RESOURCE;
+function u64(n) {
+  const s = String(n);
+  if (!/^\d+$/.test(s)) throw new Error(`Invalid u64: ${n}`);
+  return `${s}u64`;
+}
 
-function buildCreateRaceManifestString(horseNumbers, closeTimeUnix) {
-  const horsesArg = horseNumbers.map(n => `${n}u8`).join(", ");
-  return `
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "lock_fee"
-    Decimal("10")
-;
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "create_proof_of_amount"
-    Address("${OWNER_BADGE}")
-    Decimal("1")
-;
-CALL_METHOD
+// NOTE: create_race MUST stay the 3rd instruction (index 2) — the race
+// id is read from that instruction's output in getCreateRaceIdFromReceipt.
+function buildCreateRaceManifest(horseNumbers, closeTimeUnix) {
+  if (!Number.isInteger(closeTimeUnix)) throw new Error(`Invalid close time: ${closeTimeUnix}`);
+  return [
+    lockFee(),
+    proof(OPERATOR_BADGE),
+    `CALL_METHOD
     Address("${COMPONENT}")
     "create_race"
-    Array<U8>(${horsesArg})
+    Array<U8>(${horseNumbers.map(u8).join(", ")})
     ${closeTimeUnix}i64
-;
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "deposit_batch"
-    Expression("ENTIRE_WORKTOP")
-;`.trim();
+    Address("${TOTE_RESOURCE}")
+;`,
+    depositRest()
+  ].join("\n");
 }
 
-// Builds, signs, and submits a manifest string. Returns the
-// transaction intent hash (useful for polling status afterward).
-async function signAndSubmit(manifestString) {
-  const currentEpoch = await gateway.status.getCurrent().then(s => s.ledger_state.epoch);
-  const privateKey = getOraclePrivateKey();
-  const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex());
+function buildSubmitResultManifest(raceId, first, second, third, nonRunners) {
+  return [
+    lockFee(),
+    proof(ORACLE_BADGE),
+    `CALL_METHOD
+    Address("${COMPONENT}")
+    "submit_result"
+    ${u64(raceId)}
+    ${u8(first)}
+    ${u8(second)}
+    ${u8(third)}
+    Array<U8>(${(nonRunners || []).map(u8).join(", ")})
+;`,
+    depositRest()
+  ].join("\n");
+}
 
-  const manifest = {
-    instructions: { kind: "String", value: manifestString },
-    blobs: []
-  };
+function buildFinalizeManifest(raceId) {
+  return [
+    lockFee(),
+    `CALL_METHOD
+    Address("${COMPONENT}")
+    "finalize"
+    ${u64(raceId)}
+;`
+  ].join("\n");
+}
+
+function buildCancelManifest(raceId) {
+  return [
+    lockFee(),
+    proof(OPERATOR_BADGE),
+    `CALL_METHOD
+    Address("${COMPONENT}")
+    "cancel_race"
+    ${u64(raceId)}
+;`,
+    depositRest()
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------
+// Signing / submission
+// ---------------------------------------------------------------
+
+async function buildAndSubmit(manifestString) {
+  const currentEpoch = await gateway.status.getCurrent().then(s => s.ledger_state.epoch);
+  const notaryPublicKey = new PublicKey.Ed25519(privateKey.publicKey().hex());
 
   const transaction = await TransactionBuilder.new().then(builder =>
     builder
       .header({
-        networkId: NetworkId.Stokenet,
+        networkId: NETWORK_ID,
         startEpochInclusive: currentEpoch,
         endEpochExclusive: currentEpoch + 10,
         nonce: Math.floor(Math.random() * 0xffffffff),
-        notaryPublicKey: notaryPublicKey,
+        notaryPublicKey,
         notaryIsSignatory: true,
         tipPercentage: 0
       })
-      .manifest(manifest)
+      .manifest({ instructions: { kind: "String", value: manifestString }, blobs: [] })
       .notarize((hash) => privateKey.signToSignature(hash))
   );
 
+  const intentHash = (await RadixEngineToolkit.NotarizedTransaction.intentHash(transaction)).id;
   const compiled = await RadixEngineToolkit.NotarizedTransaction.compile(transaction);
-  const submitResult = await gateway.transaction.innerClient.transactionSubmit({
+  await gateway.transaction.innerClient.transactionSubmit({
     transactionSubmitRequest: { notarized_transaction_hex: Buffer.from(compiled).toString("hex") }
   });
+  console.log("[oracle] submitted", intentHash);
+  return intentHash;
+}
 
-  const intentHash = await RadixEngineToolkit.NotarizedTransaction.intentHash(transaction);
-  console.log("[oracle] submitted, intent hash:", intentHash.id, submitResult);
-
-  const status = await waitForCommit(intentHash.id);
+// Submits and waits for the final result. Throws on failure with the
+// on-chain error message included.
+async function signAndSubmit(manifestString) {
+  const intentHash = await buildAndSubmit(manifestString);
+  const status = await waitForCommit(intentHash);
   if (status.status !== "CommittedSuccess") {
-    throw new Error(`Transaction ${intentHash.id} committed with status ${status.status}`);
+    const reason = status.error_message || status.intent_status_description || "";
+    throw new Error(`Transaction ${intentHash} committed with status ${status.status} ${reason}`.trim());
   }
-
-  return intentHash.id;
+  return intentHash;
 }
 
-export async function submitCreateRace(horseNumbers, closeTimeUnix) {
-  const manifest = buildCreateRaceManifestString(horseNumbers, closeTimeUnix);
-  const intentHash = await signAndSubmit(manifest);
-  await waitForCommit(intentHash);
-  return getCreateRaceIdFromReceipt(intentHash);
+// Polls until the transaction reaches a final state. "Unknown" right
+// after submission is treated as still pending.
+export async function waitForCommit(intentHash, timeoutMs = 90000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const status = await gateway.transaction.getStatus(intentHash);
+      if (status.status !== "Pending" && status.status !== "Unknown") return status;
+    } catch (err) {
+      console.warn("[oracle] status poll failed, retrying:", err.message);
+    }
+    await new Promise(r => setTimeout(r, 2500));
+  }
+  const err = new Error(`Transaction ${intentHash} did not commit within ${timeoutMs}ms`);
+  err.intentHash = intentHash;
+  err.timeout = true;
+  throw err;
 }
 
-// SBOR-encodes a u64 as: 0x5c (prefix) + 0x0a (U64 type code) +
-// 8 little-endian bytes. Confirmed against a real committed
-// create_race receipt rather than guessed from docs.
+export async function getTxStatus(intentHash) {
+  return gateway.transaction.getStatus(intentHash);
+}
+
+// ---------------------------------------------------------------
+// Public actions
+// ---------------------------------------------------------------
+
+// Returns { intentHash } immediately after submission so the caller
+// can persist it BEFORE waiting (prevents duplicate races if the
+// server restarts while waiting).
+export async function submitCreateRaceAsync(horseNumbers, closeTimeUnix) {
+  const intentHash = await buildAndSubmit(buildCreateRaceManifest(horseNumbers, closeTimeUnix));
+  return { intentHash };
+}
+
+// SBOR u64 = 0x5c (prefix) + 0x0a (U64) + 8 bytes little-endian.
 function decodeSborU64Hex(hex) {
-  if (!hex || !hex.startsWith("5c0a")) {
-    throw new Error(`Expected SBOR U64 hex (5c0a...), got: ${hex}`);
-  }
-  const bytesHex = hex.slice(4); // strip "5c0a"
-  const bytes = Buffer.from(bytesHex, "hex");
-  return bytes.readBigUInt64LE(0);
+  if (!hex || !hex.startsWith("5c0a")) throw new Error(`Expected SBOR U64 hex (5c0a...), got: ${hex}`);
+  return Buffer.from(hex.slice(4), "hex").readBigUInt64LE(0);
 }
 
-// create_race() returns a u64 race_id as the 3rd instruction's return
-// value (index 2: lock_fee=0, create_proof_of_amount=1, create_race=2,
-// deposit_batch=3) — output order always matches manifest instruction
-// order, so this index is stable as long as the manifest shape here
-// matches buildCreateRaceManifestString() above.
-async function getCreateRaceIdFromReceipt(intentHash) {
+export async function getCreateRaceIdFromReceipt(intentHash) {
   const details = await gateway.transaction.getCommittedDetails(intentHash, {
     optIns: { receiptOutput: true }
   });
-
-  const output = details?.transaction?.receipt?.output;
-  const raceIdHex = output?.[2]?.hex;
-  if (!raceIdHex) {
-    throw new Error(`Could not find create_race output in receipt for ${intentHash}`);
-  }
+  const raceIdHex = details?.transaction?.receipt?.output?.[2]?.hex;
+  if (!raceIdHex) throw new Error(`Could not find create_race output in receipt for ${intentHash}`);
   return decodeSborU64Hex(raceIdHex).toString();
 }
 
-export async function submitRaceResult(raceId, first, second, third) {
-  const manifest = buildSubmitResultManifestString(raceId, first, second, third);
-  return signAndSubmit(manifest);
-}
-
-function buildRescueManifestString(raceId) {
-  return `
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "lock_fee"
-    Decimal("10")
-;
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "create_proof_of_amount"
-    Address("${OWNER_BADGE}")
-    Decimal("1")
-;
-CALL_METHOD
-    Address("${COMPONENT}")
-    "rescue_orphaned_pool"
-    ${raceId}u64
-;
-CALL_METHOD
-    Address("${ORACLE_ACCOUNT}")
-    "deposit_batch"
-    Expression("ENTIRE_WORKTOP")
-;`.trim();
+export async function submitRaceResult(raceId, first, second, third, nonRunners = []) {
+  return signAndSubmit(buildSubmitResultManifest(raceId, first, second, third, nonRunners));
 }
 
 export async function submitFinalize(raceId) {
-  const manifest = buildFinalizeManifestString(raceId);
-  return signAndSubmit(manifest);
+  return signAndSubmit(buildFinalizeManifest(raceId));
 }
 
-export async function submitRescueOrphanedPool(raceId) {
-  const manifest = buildRescueManifestString(raceId);
-  return signAndSubmit(manifest);
+export async function submitCancelRace(raceId) {
+  return signAndSubmit(buildCancelManifest(raceId));
 }
 
-// Polls the gateway until a submitted transaction reaches a final
-// status (CommittedSuccess / CommittedFailure / Rejected).
-export async function waitForCommit(intentHash, timeoutMs = 30000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const status = await gateway.transaction.getStatus(intentHash);
-    if (status.status !== "Pending") return status;
-    await new Promise(r => setTimeout(r, 2000));
+// ---------------------------------------------------------------
+// Reading on-chain state
+// ---------------------------------------------------------------
+
+let kvStoreAddress = KV_STORE_ADDRESS_OVERRIDE;
+
+function findFieldValue(node, fieldName, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 6) return null;
+  if (node.field_name === fieldName && typeof node.value === "string") return node.value;
+  for (const v of Object.values(node)) {
+    const found = findFieldValue(v, fieldName, depth + 1);
+    if (found) return found;
   }
-  throw new Error(`Transaction ${intentHash} did not commit within ${timeoutMs}ms`);
+  return null;
+}
+
+// The `races` KeyValueStore address changes with every new component,
+// so discover it from the component state instead of hardcoding it.
+export async function getRacesKvStore() {
+  if (kvStoreAddress) return kvStoreAddress;
+  const res = await gateway.state.innerClient.stateEntityDetails({
+    stateEntityDetailsRequest: { addresses: [COMPONENT] }
+  });
+  const state = res.items?.[0]?.details?.state;
+  const addr = findFieldValue(state, "races");
+  if (!addr || !addr.startsWith("internal_keyvaluestore_")) {
+    throw new Error(`Could not find the races KeyValueStore in component ${COMPONENT} state`);
+  }
+  kvStoreAddress = addr;
+  console.log("[oracle] races KeyValueStore:", addr);
+  return addr;
+}
+
+function sborU64KeyHex(id) {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64LE(BigInt(id));
+  return "5c0a" + buf.toString("hex");
+}
+
+// Vec<u8> comes back either as {kind:"Bytes", hex:"0102"} or as an
+// Array of U8 elements depending on gateway version — accept both.
+function u8List(field) {
+  if (!field) return [];
+  if (typeof field.hex === "string") {
+    return [...Buffer.from(field.hex, "hex")];
+  }
+  return (field.elements || []).map(e => Number(e.value));
+}
+
+function parseRaceEntry(entry) {
+  const fields = entry.value.programmatic_json.fields;
+  const get = (name) => fields.find(f => f.field_name === name);
+
+  const horseStakes = {};
+  for (const e of get("horse_stakes")?.entries || []) {
+    horseStakes[e.key.value] = e.value.value;
+  }
+  const resultField = get("result");
+  const r = resultField?.variant_name === "Some"
+    ? resultField.fields[0].fields.map(f => Number(f.value))
+    : null;
+  const nonRunners = u8List(get("non_runners"));
+
+  return {
+    totalPool: get("total_pool")?.value ?? "0",
+    finalizedPool: get("finalized_pool")?.value ?? "0",
+    refundPool: get("refund_pool")?.value ?? "0",
+    weightedTotal: get("weighted_total")?.value ?? "0",
+    refundAll: get("refund_all")?.value === true,
+    horses: u8List(get("horses")),
+    horseStakes,
+    nonRunners,
+    status: get("status")?.variant_name,
+    closeTime: Number(get("close_time")?.value ?? 0),
+    result: r ? { first: r[0], second: r[1], third: r[2] } : null
+  };
+}
+
+// Reads one or many races. Returns { [onChainRaceId]: race }.
+export async function readRaces(onChainIds) {
+  const ids = [...new Set(onChainIds.map(String))];
+  const out = {};
+  if (ids.length === 0) return out;
+  const kv = await getRacesKvStore();
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    const res = await gateway.state.innerClient.keyValueStoreData({
+      stateKeyValueStoreDataRequest: {
+        key_value_store_address: kv,
+        keys: chunk.map(id => ({ key_hex: sborU64KeyHex(id) }))
+      }
+    });
+    for (const entry of res.entries || []) {
+      const id = String(entry.key.programmatic_json.value);
+      out[id] = parseRaceEntry(entry);
+    }
+  }
+  return out;
+}
+
+export async function readRace(onChainId) {
+  return (await readRaces([onChainId]))[String(onChainId)] || null;
+}
+
+export async function getOracleXrdBalance() {
+  const details = await gateway.state.getEntityDetailsVaultAggregated(ORACLE_ACCOUNT);
+  const item = details.fungible_resources?.items?.find(r => r.resource_address === TOTE_RESOURCE);
+  return item ? item.vaults.items.reduce((s, v) => s + parseFloat(v.amount), 0) : 0;
 }
