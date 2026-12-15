@@ -76,8 +76,8 @@ export function notifyResult(course, race, result, pools) {
 
 export function notifyFinalized(course, race) {
   return announce(
-    `✅ <b>${esc(race.time)} ${esc(course)} is settled</b>\nWinners can claim their XRD now.`,
-    keyboard([[["💸 Claim winnings", siteLink()]]])
+    `✅ <b>${esc(race.time)} ${esc(course)} is settled</b>\nPayouts and refunds are ready — open My Bets to collect.`,
+    keyboard([[["💸 Open My Bets", siteLink()]]])
   );
 }
 

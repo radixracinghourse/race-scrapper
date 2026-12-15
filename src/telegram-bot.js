@@ -118,7 +118,24 @@ export async function dmRaceEvent(kind, course, race, extra = {}) {
       });
       await dm(account, `📣 Result for ${title}\n${lines.join("\n")}\n⏳ Payouts unlock in 10 minutes.`, null);
     } else if (kind === "settled") {
-      await dm(account, `💸 ${title} is settled — claim your ${sym} now.`, keyboard([[["💸 Claim now", siteLink()]]]));
+      // Tell each bettor what actually happened to their tickets.
+      const pool = (await deps.readRaces([race.onChainRaceId]).catch(() => ({})))[String(race.onChainRaceId)];
+      const r = pool?.result;
+      let won = 0, refunded = 0, lost = 0;
+      for (const t of tickets) {
+        const h = Number(t.horseId);
+        if (pool?.status === "Cancelled" || pool?.refundAll || (pool?.nonRunners || []).includes(h)) refunded++;
+        else if (r && [r.first, r.second, r.third].includes(h)) won++;
+        else lost++;
+      }
+      const lines = [];
+      if (won) lines.push(`🏆 ${won} winning ticket${won > 1 ? "s" : ""} — claim your ${sym}!`);
+      if (refunded) lines.push(pool?.refundAll
+        ? `↩️ Nobody backed a placed horse, so every bet is refunded in full — collect your ${sym}.`
+        : `↩️ ${refunded} ticket${refunded > 1 ? "s" : ""} refunded in full.`);
+      if (lost) lines.push(`❌ ${lost} ticket${lost > 1 ? "s" : ""} didn't place this time.`);
+      await dm(account, `💸 ${title} is settled\n${lines.join("\n")}`,
+        won || refunded ? keyboard([[[won ? "💸 Claim now" : "↩️ Collect refund", siteLink()]]]) : null);
     } else if (kind === "cancelled") {
       await dm(account, `↩️ ${title} was cancelled — your ${sym} is refundable in full.`, keyboard([[["↩️ Get my refund", siteLink()]]]));
     }
