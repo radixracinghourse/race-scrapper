@@ -54,13 +54,24 @@ export const LEADERBOARD_EXCLUDE = new Set(
   (process.env.LEADERBOARD_EXCLUDE || "").split(",").map(s => s.trim()).filter(Boolean)
 );
 
+export const EXPLORER_URL = IS_MAINNET ? "https://dashboard.radixdlt.com" : "https://stokenet-dashboard.radixdlt.com";
+
 export const SITE_URL = (process.env.SITE_URL || "https://radixarena.lol").replace(/\/$/, "");
 
 // Optional Telegram announcements.
 export const TELEGRAM = {
   token: (process.env.TELEGRAM_BOT_TOKEN || "").trim(),
   chatId: (process.env.TELEGRAM_CHAT_ID || "").trim(),
-  adminChatId: (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim()
+  adminChatId: (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim(),
+  // Secret path segment for the command webhook (/next, /top ...).
+  webhookSecret: (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim(),
+  // Minutes before betting closes to post "last call" alerts.
+  countdownMinutes: (process.env.TELEGRAM_COUNTDOWN_MINUTES || "5")
+    .split(",").map(Number).filter(n => n > 0 && n < 180),
+  // true: last-call alerts for every race; false: only races with bets.
+  countdownAll: process.env.TELEGRAM_COUNTDOWN_ALL === "true",
+  minBetAlert: Number(process.env.TELEGRAM_MIN_BET_ALERT || 0),
+  bigWinAlert: Number(process.env.TELEGRAM_BIG_WIN_ALERT || 50)
 };
 
 const pk = required("ORACLE_PRIVATE_KEY");

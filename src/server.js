@@ -13,8 +13,10 @@ import {
   readRaces, readRace, getRacesKvStore, getOracleXrdBalance
 } from "./oracle.js";
 import { saveState, loadState } from "./persistence.js";
-import { notifyCard, notifyRaceOpened, notifyResult, notifyFinalized, notifyCancelled, alertAdmin } from "./notify.js";
-import { updateLeaderboard, getLeaderboard } from "./leaderboard.js";
+import { notifyCard, notifyResult, notifyFinalized, notifyCancelled, alertAdmin } from "./notify.js";
+import { updateLeaderboard, getLeaderboard, getDailyStats, setBigPayoutHandler } from "./leaderboard.js";
+import { initBot, watchTick, onPayout, dailyRecap, handleUpdate, registerWebhook } from "./telegram-bot.js";
+import { TELEGRAM } from "./config.js";
 
 process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
 
@@ -177,8 +179,6 @@ async function ensureOnChainRace(race) {
     race.pendingCreateIntent = null;
     await persist();
     console.log(`[create] on-chain race ${race.onChainRaceId} for ${race.raceId} (${race.date} ${race.time})`);
-    const m = findRace(race.raceId, { includeHistory: true })?.meeting;
-    notifyRaceOpened(m?.course || "", race);
     return race;
   });
 }
@@ -254,6 +254,14 @@ app.post("/api/races/:raceId/open", expensiveLimiter, async (req, res) => {
 });
 
 app.get("/api/leaderboard", (req, res) => res.json(getLeaderboard()));
+
+// Telegram command webhook. The secret in the path proves the call
+// comes from Telegram (only Telegram knows the registered URL).
+app.post("/telegram/:secret", (req, res) => {
+  if (!TELEGRAM.webhookSecret || req.params.secret !== TELEGRAM.webhookSecret) return res.sendStatus(404);
+  res.sendStatus(200);
+  handleUpdate(req.body).catch(err => console.warn("[bot] update failed:", err.message));
+});
 
 app.get("/api/onchain/race/:onChainRaceId/pool", async (req, res) => {
   try {
@@ -611,7 +619,20 @@ cron.schedule("15 * * * *", async () => {
   }
 });
 
-cron.schedule("*/5 * * * *", () => updateLeaderboard());
+// Leaderboard scan every minute (also drives 💰 big-win alerts).
+setBigPayoutHandler(onPayout);
+cron.schedule("* * * * *", () => updateLeaderboard());
+
+// Telegram community bot.
+initBot({
+  getMeetings: () => todaysCard,
+  readRaces,
+  closeTimeOf: (r) => ukLocalTimeToUnixSeconds(r.date, r.time) - 60,
+  getLeaderboard,
+  getDailyStats
+});
+cron.schedule("*/30 * * * * *", () => watchTick());
+cron.schedule("45 21 * * *", () => dailyRecap(), { timezone: "Europe/London" });
 
 // ---------------------------------------------------------------
 // Boot
@@ -619,6 +640,7 @@ cron.schedule("*/5 * * * *", () => updateLeaderboard());
 
 (async () => {
   updateLeaderboard();
+  registerWebhook();
   try {
     await getRacesKvStore();
   } catch (err) {

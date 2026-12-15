@@ -25,7 +25,9 @@ const tag = IS_MAINNET ? "" : " <i>(testnet)</i>";
 const fmt = (n) => Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 2 });
 
 export function announce(html) { return send(TELEGRAM.chatId, html + tag); }
-export function alertAdmin(html) { return send(TELEGRAM.adminChatId || TELEGRAM.chatId, "🛠 " + html + tag); }
+// Operator-only alerts (e.g. low server balance). Never posted to the
+// community group: without TELEGRAM_ADMIN_CHAT_ID they only go to logs.
+export function alertAdmin(html) { return send(TELEGRAM.adminChatId, "🛠 " + html + tag); }
 
 export function notifyCard(meetings) {
   const races = meetings.flatMap(m => m.races.map(r => ({ course: m.course, time: r.time })))
