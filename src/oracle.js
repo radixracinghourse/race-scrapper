@@ -234,6 +234,7 @@ export async function submitCancelRace(raceId) {
 // ---------------------------------------------------------------
 
 let kvStoreAddress = KV_STORE_ADDRESS_OVERRIDE;
+let receiptResource = null;
 
 function findFieldValue(node, fieldName, depth = 0) {
   if (!node || typeof node !== "object" || depth > 6) return null;
@@ -253,6 +254,7 @@ export async function getRacesKvStore() {
     stateEntityDetailsRequest: { addresses: [COMPONENT] }
   });
   const state = res.items?.[0]?.details?.state;
+  receiptResource = findFieldValue(state, "receipt_manager");
   const addr = findFieldValue(state, "races");
   if (!addr || !addr.startsWith("internal_keyvaluestore_")) {
     throw new Error(`Could not find the races KeyValueStore in component ${COMPONENT} state`);
@@ -337,4 +339,41 @@ export async function getOracleXrdBalance() {
   const details = await gateway.state.getEntityDetailsVaultAggregated(ORACLE_ACCOUNT);
   const item = details.fungible_resources?.items?.find(r => r.resource_address === TOTE_RESOURCE);
   return item ? item.vaults.items.reduce((s, v) => s + parseFloat(v.amount), 0) : 0;
+}
+
+// Bet receipt NFT resource (discovered from the component state).
+export async function getReceiptResource() {
+  if (receiptResource) return receiptResource;
+  try {
+    const res = await gateway.state.innerClient.stateEntityDetails({
+      stateEntityDetailsRequest: { addresses: [COMPONENT] }
+    });
+    receiptResource = findFieldValue(res.items?.[0]?.details?.state, "receipt_manager");
+  } catch (err) {
+    console.warn("[oracle] could not read receipt resource:", err.message);
+  }
+  return receiptResource;
+}
+
+// Reads bet receipt data: { [localId]: { raceId, horseId, stake } }.
+// Burned receipts may come back without data — they are skipped.
+export async function readReceipts(ids) {
+  const out = {};
+  const res = await getReceiptResource();
+  if (!res || !ids.length) return out;
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    try {
+      const items = await gateway.state.getNonFungibleData(res, chunk);
+      for (const nft of items || []) {
+        const fields = nft?.data?.programmatic_json?.fields;
+        if (!fields) continue;
+        const get = (n) => fields.find(f => f.field_name === n)?.value;
+        out[nft.non_fungible_id] = { raceId: String(get("race_id")), horseId: Number(get("horse_id")), stake: get("stake") };
+      }
+    } catch (err) {
+      console.warn("[oracle] readReceipts failed:", err.message);
+    }
+  }
+  return out;
 }

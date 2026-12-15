@@ -69,7 +69,7 @@ export const TELEGRAM = {
   countdownMinutes: (process.env.TELEGRAM_COUNTDOWN_MINUTES || "5")
     .split(",").map(Number).filter(n => n > 0 && n < 180),
   // true: last-call alerts for every race; false: only races with bets.
-  countdownAll: process.env.TELEGRAM_COUNTDOWN_ALL === "true",
+  countdownAll: process.env.TELEGRAM_COUNTDOWN_ALL !== "false",
   minBetAlert: Number(process.env.TELEGRAM_MIN_BET_ALERT || 0),
   bigWinAlert: Number(process.env.TELEGRAM_BIG_WIN_ALERT || 50)
 };

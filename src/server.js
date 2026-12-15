@@ -14,8 +14,8 @@ import {
 } from "./oracle.js";
 import { saveState, loadState } from "./persistence.js";
 import { notifyCard, notifyResult, notifyFinalized, notifyCancelled, alertAdmin } from "./notify.js";
-import { updateLeaderboard, getLeaderboard, getDailyStats, setBigPayoutHandler } from "./leaderboard.js";
-import { initBot, watchTick, onPayout, dailyRecap, handleUpdate, registerWebhook } from "./telegram-bot.js";
+import { updateLeaderboard, getLeaderboard, getDailyStats, setBigPayoutHandler, getAccountHistory } from "./leaderboard.js";
+import { initBot, watchTick, onPayout, dailyRecap, handleUpdate, registerWebhook, hourlyDigest, leaderboardPost } from "./telegram-bot.js";
 import { TELEGRAM } from "./config.js";
 
 process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
@@ -254,6 +254,12 @@ app.post("/api/races/:raceId/open", expensiveLimiter, async (req, res) => {
 });
 
 app.get("/api/leaderboard", (req, res) => res.json(getLeaderboard()));
+
+// On-chain bet history of one account (works on any device).
+app.get("/api/history/:account", (req, res) => {
+  if (!/^account_[a-z0-9_]{20,100}$/.test(req.params.account)) return res.status(400).json({ error: "Bad account" });
+  res.json(getAccountHistory(req.params.account));
+});
 
 // Telegram command webhook. The secret in the path proves the call
 // comes from Telegram (only Telegram knows the registered URL).
@@ -633,6 +639,8 @@ initBot({
 });
 cron.schedule("*/30 * * * * *", () => watchTick());
 cron.schedule("45 21 * * *", () => dailyRecap(), { timezone: "Europe/London" });
+cron.schedule("2 * * * *", () => hourlyDigest().catch(() => {}), { timezone: "Europe/London" });
+cron.schedule("30 13 * * *", () => leaderboardPost().catch(() => {}), { timezone: "Europe/London" });
 
 // ---------------------------------------------------------------
 // Boot

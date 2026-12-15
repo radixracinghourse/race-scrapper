@@ -11,7 +11,7 @@
 // Everything is best-effort: Telegram problems never affect betting
 // or settlement.
 import { TELEGRAM, SITE_URL, IS_MAINNET, EXPLORER_URL } from "./config.js";
-import { announce } from "./notify.js";
+import { announce, keyboard, siteLink, raceLink } from "./notify.js";
 
 let deps = null; // { getMeetings, readRaces, closeTimeOf, getLeaderboard, getDailyStats }
 const stakeSnapshots = new Map(); // onChainRaceId -> { horse: amount }
@@ -73,8 +73,9 @@ export async function watchTick() {
           if (lines.length) {
             const fav = favourite(cur, total);
             await announce(
-              `🎯 <b>New bets · ${esc(meeting.course)} ${esc(race.time)}</b>\n${lines.join("\n")}\n` +
-              `Pool: <b>${fmt(total)} XRD</b>${fav ? ` · fav №${fav.horse} (${fav.pct}%)` : ""}\n👉 ${SITE_URL}`
+              `🎯 <b>NEW BETS · ${esc(race.time)} ${esc(meeting.course)}</b>\n${lines.join("\n")}\n━━━━━━━━━━━━━━\n` +
+              `💰 Pool: <b>${fmt(total)} XRD</b>${fav ? `\n⭐ Favourite: №${fav.horse} (${fav.pct}% of pool)` : ""}`,
+              keyboard([[["🏇 Bet on this race", raceLink(race.raceId)]]])
             );
           }
         }
@@ -90,11 +91,11 @@ export async function watchTick() {
         countdownSent.add(key);
         const fav = pool ? favourite(pool.horseStakes, total) : null;
         await announce(
-          `⏰ <b>${mins} min left · ${esc(meeting.course)} ${esc(race.time)}</b>\n${esc(race.title || "")}\n` +
+          `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
           (total > 0
-            ? `Pool: <b>${fmt(total)} XRD</b> · ${fav.backed} horses backed · fav №${fav.horse} (${fav.pct}%)`
-            : `No bets yet — be the first to set the odds!`) +
-          `\n👉 ${SITE_URL}`
+            ? `💰 Pool: <b>${fmt(total)} XRD</b> · ${fav.backed} horses backed\n⭐ Favourite: №${fav.horse} (${fav.pct}%)`
+            : `No bets yet — be the first to set the odds! 🚀`),
+          keyboard([[["⚡ Bet now", raceLink(race.raceId)]]])
         );
       }
     }
@@ -109,7 +110,10 @@ export async function watchTick() {
 // 💰 called by the leaderboard scanner for each new payout
 export function onPayout(account, amount) {
   if (amount < TELEGRAM.bigWinAlert) return;
-  announce(`💰 <b>Big win!</b> ${acctLink(account)} just collected <b>${fmt(amount)} XRD</b> 🏆\n👉 ${SITE_URL}`);
+  announce(
+    `💰 <b>BIG WIN!</b>\n${acctLink(account)} just collected <b>${fmt(amount)} XRD</b> 🏆\nWho's next?`,
+    keyboard([[["🏇 Try your luck", siteLink()], ["🏆 Leaderboard", siteLink("#leaders")]]])
+  );
 }
 
 // 📊 daily recap
@@ -120,63 +124,104 @@ export function dailyRecap() {
   const winners = d.topWinners.map((r, i) => `${["🥇", "🥈", "🥉"][i]} ${acctLink(r.account)} +${fmt(r.net)} XRD`).join("\n") || "—";
   const bettors = d.topBettors.map((r, i) => `${i + 1}. ${acctLink(r.account)} ${fmt(r.wagered)} XRD (${r.bets} bets)`).join("\n");
   return announce(
-    `📊 <b>Daily recap · ${d.date}</b>\nVolume: <b>${fmt(d.volume)} XRD</b> · ${d.players} players\n\n` +
-    `<b>Top winners</b>\n${winners}\n\n<b>Top bettors</b>\n${bettors}\n\nSee you tomorrow 🏇 ${SITE_URL}`
+    `📊 <b>DAILY RECAP · ${d.date}</b>\n━━━━━━━━━━━━━━\n💰 Volume: <b>${fmt(d.volume)} XRD</b>\n👥 Players: <b>${d.players}</b>\n\n` +
+    `<b>🏆 Top winners</b>\n${winners}\n\n<b>🔥 Top bettors</b>\n${bettors}\n━━━━━━━━━━━━━━\nSee you tomorrow 🏇`,
+    keyboard([[["🏆 Full leaderboard", siteLink("#leaders")]]])
   );
 }
 
 // ---------------------------------------------------------------
 // Commands (webhook)
 // ---------------------------------------------------------------
-async function reply(chatId, html) {
+async function reply(chatId, html, markup) {
   try {
+    const body = { chat_id: chatId, text: html, parse_mode: "HTML", disable_web_page_preview: true };
+    if (markup) body.reply_markup = markup;
     await fetch(`https://api.telegram.org/bot${TELEGRAM.token}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: html, parse_mode: "HTML", disable_web_page_preview: true })
+      body: JSON.stringify(body)
     });
   } catch (err) {
     console.warn("[bot] reply failed:", err.message);
   }
 }
 
-async function cmdNext(limit) {
+// Returns { text, markup } for the next `limit` races.
+async function nextRaces(limit) {
   const now = nowSec();
   const upcoming = todaysRaces()
     .map(x => ({ ...x, close: deps.closeTimeOf(x.race) }))
     .filter(x => x.close > now)
     .sort((a, b) => a.close - b.close)
     .slice(0, limit);
-  if (!upcoming.length) return "No more races today — new card at 6am UK 🌅";
+  if (!upcoming.length) return { text: "No more races today — new card at 6am UK 🌅", markup: null, count: 0 };
   const ids = upcoming.filter(x => x.race.onChainRaceId).map(x => x.race.onChainRaceId);
   const pools = ids.length ? await deps.readRaces(ids) : {};
   const lines = upcoming.map(({ meeting, race, close }) => {
     const p = race.onChainRaceId ? pools[String(race.onChainRaceId)] : null;
     const total = p ? parseFloat(p.totalPool) : 0;
     const mins = Math.max(0, Math.round((close - now) / 60));
-    return `🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b> · closes in ${mins}m\n   ${total > 0 ? `Pool ${fmt(total)} XRD` : "No bets yet"}`;
+    const when = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+    return `🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n     ⏱ closes in ${when} · ${total > 0 ? `💰 ${fmt(total)} XRD` : "no bets yet"}`;
   });
-  return `${lines.join("\n")}\n\n👉 ${SITE_URL}`;
+  const buttons = upcoming.slice(0, 6).map(({ meeting, race }) => [[`${race.time} ${meeting.course}`.slice(0, 40), raceLink(race.raceId)]]);
+  return { text: lines.join("\n"), markup: keyboard(buttons), count: upcoming.length };
 }
+
+async function cmdNext(limit) {
+  const r = await nextRaces(limit);
+  return { text: r.count ? `🔔 <b>COMING UP</b>\n━━━━━━━━━━━━━━\n${r.text}` : r.text, markup: r.markup };
+}
+
+// 🔔 hourly "coming up" reminder (only while races are coming)
+export async function hourlyDigest() {
+  if (!deps || !TELEGRAM.token || !TELEGRAM.chatId) return;
+  const now = nowSec();
+  const soon = todaysRaces().some(x => {
+    const c = deps.closeTimeOf(x.race);
+    return c > now && c - now < 90 * 60;
+  });
+  if (!soon) return;
+  const r = await nextRaces(3);
+  if (r.count) await announce(`🔔 <b>COMING UP NEXT</b>\n━━━━━━━━━━━━━━\n${r.text}`, r.markup);
+}
+
+// 🏆 leaderboard post (midday)
+export async function leaderboardPost() {
+  if (!deps || !TELEGRAM.token || !TELEGRAM.chatId) return;
+  const lb = deps.getLeaderboard(5);
+  if (!lb.topVolume.length) return;
+  await announce(cmdTop().text, keyboard([[["🏆 Full leaderboard", siteLink("#leaders")], ["🏇 Bet now", siteLink()]]]));
+}
+
+const MEDALS = ["🥇", "🥈", "🥉", "4.", "5."];
 
 function cmdTop() {
   const lb = deps.getLeaderboard(5);
-  const w = lb.topWinners.map((r, i) => `${i + 1}. ${acctLink(r.account)} +${fmt(r.net)} XRD`).join("\n") || "No winners yet";
-  const v = lb.topVolume.map((r, i) => `${i + 1}. ${acctLink(r.account)} ${fmt(r.wagered)} XRD`).join("\n") || "No bets yet";
-  return `🏆 <b>Top winners</b>\n${w}\n\n🔥 <b>Top volume</b>\n${v}\n\nFull board 👉 ${SITE_URL}`;
+  const w = lb.topWinners.map((r, i) => `${MEDALS[i]} ${acctLink(r.account)} · <b>+${fmt(r.net)} XRD</b>`).join("\n") || "No winners yet";
+  const v = lb.topVolume.map((r, i) => `${MEDALS[i]} ${acctLink(r.account)} · <b>${fmt(r.wagered)} XRD</b>`).join("\n") || "No bets yet";
+  return {
+    text: `🏆 <b>LEADERBOARD</b>\n━━━━━━━━━━━━━━\n<b>Top winners</b>\n${w}\n\n<b>Top volume</b>\n${v}`,
+    markup: keyboard([[["🏆 Full leaderboard", siteLink("#leaders")]]])
+  };
 }
 
 function cmdToday() {
   const d = deps.getDailyStats();
-  return `📊 <b>Today (${d.date})</b>\nVolume: <b>${fmt(d.volume)} XRD</b> · ${d.players} players\n👉 ${SITE_URL}`;
+  return {
+    text: `📊 <b>TODAY · ${d.date}</b>\n━━━━━━━━━━━━━━\n💰 Volume: <b>${fmt(d.volume)} XRD</b>\n👥 Players: <b>${d.players}</b>`,
+    markup: keyboard([[["🏇 Bet now", siteLink()]]])
+  };
 }
 
-const HELP = `🏇 <b>Radix Arena bot</b>${IS_MAINNET ? "" : " <i>(testnet)</i>"}
-/next — next 3 races & their pools
+const HELP = `🏇 <b>RADIX ARENA</b>${IS_MAINNET ? "" : " <i>(testnet)</i>"}
+On-chain horse racing pools on Radix.
+━━━━━━━━━━━━━━
+/next — next 3 races & pools
 /races — all remaining races today
 /top — leaderboard
-/today — today's volume
-Bet 👉 ${SITE_URL}`;
+/today — today's volume`;
 
 export async function handleUpdate(update) {
   const msg = update?.message;
@@ -188,9 +233,9 @@ export async function handleUpdate(update) {
   else if (cmd === "/races") out = await cmdNext(30);
   else if (cmd === "/top" || cmd === "/leaderboard") out = cmdTop();
   else if (cmd === "/today") out = cmdToday();
-  else if (cmd === "/start" || cmd === "/help") out = HELP;
+  else if (cmd === "/start" || cmd === "/help") out = { text: HELP, markup: keyboard([[["🏇 Open Radix Arena", siteLink()]]]) };
   else return;
-  await reply(msg.chat.id, out);
+  await reply(msg.chat.id, out.text, out.markup);
 }
 
 // Registers https://<railway-domain>/telegram/<secret> with Telegram.

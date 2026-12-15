@@ -5,12 +5,13 @@
 //   component balance down + account up  => that account was paid
 // (claims and refunds). Fees are reported separately by the gateway,
 // so they never count.
-import { gateway } from "./oracle.js";
+import { gateway, getReceiptResource, readReceipts } from "./oracle.js";
 import { COMPONENT, ORACLE_ACCOUNT, TOTE_RESOURCE, NETWORK_NAME, LEADERBOARD_EXCLUDE } from "./config.js";
 import { saveJson, loadJson } from "./persistence.js";
 
-const KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:leaderboard`;
-let lb = { cursor: 0, accounts: {}, daily: {}, updatedAt: null };
+const KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:leaderboard:v2`;
+let lb = { cursor: 0, accounts: {}, daily: {}, tickets: {}, updatedAt: null };
+const MAX_TICKETS_PER_ACCOUNT = 300;
 let onBigPayout = null; // callback(account, amount)
 export function setBigPayoutHandler(fn) { onBigPayout = fn; }
 
@@ -22,6 +23,27 @@ let running = false;
 
 function isContractEntity(addr) {
   return addr === COMPONENT || addr.startsWith("internal_vault_");
+}
+
+// Ticket history: which receipt NFTs each account received (bets) and
+// gave up (claims), with the transaction ids. Race/horse/stake are
+// filled in afterwards from the NFT data.
+function processTickets(tx, receipt, newIds) {
+  for (const c of tx.balance_changes?.non_fungible_balance_changes || []) {
+    if (c.resource_address !== receipt || !c.entity_address.startsWith("account_")) continue;
+    const list = ((lb.tickets ||= {})[c.entity_address] ||= []);
+    for (const id of c.added || []) {
+      if (!list.some(t => t.id === id)) {
+        list.push({ id, placedAt: tx.confirmed_at, betTx: tx.intent_hash });
+        newIds.push(id);
+      }
+    }
+    for (const id of c.removed || []) {
+      const t = list.find(x => x.id === id);
+      if (t) { t.claimedAt = tx.confirmed_at; t.claimTx = tx.intent_hash; }
+    }
+    if (list.length > MAX_TICKETS_PER_ACCOUNT) list.splice(0, list.length - MAX_TICKETS_PER_ACCOUNT);
+  }
 }
 
 function processTx(tx, live) {
@@ -60,6 +82,8 @@ export async function updateLeaderboard() {
       else live = false;
       loaded = true;
     }
+    const receipt = await getReceiptResource();
+    const newIds = [];
     for (let page = 0; page < 20; page++) {
       const req = {
         affected_global_entities_filter: [COMPONENT],
@@ -73,9 +97,17 @@ export async function updateLeaderboard() {
       const items = res.items || [];
       for (const tx of items) {
         processTx(tx, live);
+        if (receipt) processTickets(tx, receipt, newIds);
         if (tx.state_version > lb.cursor) lb.cursor = tx.state_version;
       }
       if (items.length < 100) break;
+    }
+    // Fill race / horse / stake for new tickets (while they still exist).
+    if (newIds.length) {
+      const data = await readReceipts(newIds);
+      for (const list of Object.values(lb.tickets || {})) {
+        for (const t of list) if (data[t.id] && t.raceId === undefined) Object.assign(t, data[t.id]);
+      }
     }
     // keep only the last 3 UK days of daily stats
     const days = Object.keys(lb.daily || {}).sort();
@@ -118,5 +150,17 @@ export function getDailyStats(date = ukDate()) {
     players: rows.filter(r => r.bets > 0).length,
     topWinners: rows.filter(r => r.net > 0).sort((a, b) => b.net - a.net).slice(0, 3),
     topBettors: rows.filter(r => r.wagered > 0).sort((a, b) => b.wagered - a.wagered).slice(0, 3)
+  };
+}
+
+// One account's on-chain betting history + totals.
+export function getAccountHistory(account) {
+  const a = lb.accounts[account] || { wagered: 0, returned: 0, bets: 0, claims: 0 };
+  const tickets = [...((lb.tickets || {})[account] || [])].reverse().slice(0, 100);
+  return {
+    account,
+    totals: { wagered: a.wagered, returned: a.returned, net: a.returned - a.wagered, bets: a.bets, claims: a.claims },
+    tickets,
+    updatedAt: lb.updatedAt
   };
 }
