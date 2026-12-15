@@ -57,12 +57,19 @@ export function notifyRaceOpened(course, race) {
   return announce(`🟢 Betting opened on-chain: <b>${esc(course)} ${esc(race.time)}</b> — ${esc(race.title || "")}\n${SITE_URL}`);
 }
 
-export function notifyResult(course, race, result, totalPool) {
+// "💰 Pools" block listing every pool of a race: • 100 XRD / • 50 WOWO
+export function poolsBlock(pools) {
+  if (!pools?.length) return "";
+  if (pools.length === 1) return `💰 Pool: <b>${fmt(pools[0].total)} ${esc(pools[0].symbol)}</b>`;
+  return `💰 Pools:\n${pools.map(p => `• <b>${fmt(p.total)} ${esc(p.symbol)}</b>`).join("\n")}`;
+}
+
+export function notifyResult(course, race, result, pools) {
   return announce(
     `🏁 <b>RESULT · ${esc(race.time)} ${esc(course)}</b>\n━━━━━━━━━━━━━━\n` +
     `🥇 №${result.first}\n🥈 №${result.second}\n🥉 №${result.third}\n━━━━━━━━━━━━━━\n` +
     (result.nonRunners?.length ? `↩️ Non-runners refunded: №${result.nonRunners.join(", №")}\n` : "") +
-    `💰 Pool: <b>${fmt(totalPool)} XRD</b>\n⏳ Payouts unlock in 10 minutes`,
+    `${poolsBlock(pools)}\n⏳ Payouts unlock in 10 minutes`,
     keyboard([[["📋 My Bets", siteLink()]]])
   );
 }

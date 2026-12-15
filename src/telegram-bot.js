@@ -28,6 +28,20 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 
 export function initBot(d) { deps = d; loadLinks(); }
 
+// "💰 Pools" lines: one per pool, with the favourite where there are bets.
+function poolLines(pools) {
+  const line = (p) => {
+    const fav = favourite(p.stakes, p.total);
+    return `<b>${fmt(p.total)} ${esc(p.symbol)}</b>${fav ? ` · fav №${fav.horse} (${fav.pct}%)` : ""}`;
+  };
+  if (pools.length === 1) return `💰 Pool: ${line(pools[0])}`;
+  return `💰 Pools:\n${pools.map(p => `• ${line(p)}`).join("\n")}`;
+}
+
+function poolsOnChainIds(race) {
+  return (deps.poolsOf ? deps.poolsOf(race) : [race]).map(p => p.onChainRaceId).filter(id => id != null);
+}
+
 // ---------------------------------------------------------------
 // Wallet <-> Telegram links for personal DM alerts.
 // All bet data is public on-chain, so linking needs no signature:
@@ -177,23 +191,24 @@ export async function watchTick() {
         stakeSnapshots.set(String(race.onChainRaceId), { ...cur });
       }
 
-      // ⏰ last call (once per real race, from its XRD pool)
+      // ⏰ last call (once per real race, listing every pool)
       for (const mins of (isMain ? TELEGRAM.countdownMinutes : [])) {
         const key = `${race.raceId}:${mins}`;
         const secsLeft = close - now;
         if (countdownSent.has(key) || secsLeft > mins * 60 || secsLeft <= (mins - 1) * 60) continue;
-        if (!TELEGRAM.countdownAll && !(total > 0)) continue;
+        const pools = await deps.poolSummary(race);
+        const anyBets = pools.some(p => p.total > 0);
+        if (!TELEGRAM.countdownAll && !anyBets) continue;
         countdownSent.add(key);
-        const fav = pool ? favourite(pool.horseStakes, total) : null;
-        const smart = race.onChainRaceId ? Object.entries(deps.getSmartMoney(race.onChainRaceId)).sort((a, b) => b[1] - a[1])[0] : null;
+        const smartIds = poolsOnChainIds(race);
+        const smartAll = {};
+        for (const id of smartIds) for (const [h, n] of Object.entries(deps.getSmartMoney(id))) smartAll[h] = Math.max(smartAll[h] || 0, n);
+        const smart = Object.entries(smartAll).sort((a, b) => b[1] - a[1])[0];
         await announce(
           `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
-          (sym !== "XRD" ? `🪙 Token race — bets in <b>${esc(sym)}</b>\n` : "") +
-          (total > 0
-            ? `💰 Pool: <b>${fmt(total)} ${sym}</b> · ${fav.backed} horses backed\n⭐ Favourite: №${fav.horse} (${fav.pct}%)`
-            : `No bets yet — be the first to set the odds! 🚀`) +
-          (smart ? `\n🧠 Smart money: №${smart[0]} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : "") +
-          ((deps.extraPoolSymbols?.(race.raceId) || []).length ? `\n🪙 Also open: ${deps.extraPoolSymbols(race.raceId).join(", ")} pool` : ""),
+          poolLines(pools) +
+          (anyBets ? "" : `\nNo bets yet — be the first to set the odds! 🚀`) +
+          (smart ? `\n🧠 Smart money: №${smart[0]} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : ""),
           keyboard([[["⚡ Bet now", raceLink(race.raceId)]]])
         );
       }
@@ -255,14 +270,13 @@ async function nextRaces(limit) {
     .sort((a, b) => a.close - b.close)
     .slice(0, limit);
   if (!upcoming.length) return { text: "No more races today — new card at 6am UK 🌅", markup: null, count: 0 };
-  const ids = upcoming.filter(x => x.race.onChainRaceId).map(x => x.race.onChainRaceId);
-  const pools = ids.length ? await deps.readRaces(ids) : {};
-  const lines = upcoming.map(({ meeting, race, close }) => {
-    const p = race.onChainRaceId ? pools[String(race.onChainRaceId)] : null;
-    const total = p ? parseFloat(p.totalPool) : 0;
+  const summaries = await Promise.all(upcoming.map(({ race }) => deps.poolSummary(race)));
+  const lines = upcoming.map(({ meeting, race, close }, i) => {
     const mins = Math.max(0, Math.round((close - now) / 60));
     const when = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
-    return `🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n     ⏱ closes in ${when} · ${total > 0 ? `💰 ${fmt(total)} XRD` : "no bets yet"}`;
+    const pools = summaries[i];
+    const poolText = pools.map(p => `${fmt(p.total)} ${esc(p.symbol)}`).join(" · ");
+    return `🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n     ⏱ closes in ${when} · 💰 ${poolText}`;
   });
   const buttons = upcoming.slice(0, 6).map(({ meeting, race }) => [[`${race.time} ${meeting.course}`.slice(0, 40), raceLink(race.raceId)]]);
   return { text: lines.join("\n"), markup: keyboard(buttons), count: upcoming.length };

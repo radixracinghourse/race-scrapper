@@ -94,6 +94,23 @@ function poolsOf(race) {
   return [race, ...Object.values(race.tokenPools || {})];
 }
 
+// Every pool a race offers right now (XRD + configured token pools +
+// any token pool that already has bets), with live totals.
+// -> [{ symbol, resource, total, stakes }]
+async function poolSummary(mainRace) {
+  const resources = [...new Set([null, ...extraPoolsFor(mainRace.raceId), ...Object.keys(mainRace.tokenPools || {})])];
+  const pools = resources.map(r => (isXrd(r) ? mainRace : (mainRace.tokenPools || {})[r] || { paymentResource: r }));
+  const ids = pools.filter(p => p.onChainRaceId != null).map(p => p.onChainRaceId);
+  const chain = ids.length ? await readRaces(ids).catch(() => ({})) : {};
+  const out = [];
+  for (let i = 0; i < pools.length; i++) {
+    const meta = await metaFor(resources[i]);
+    const oc = pools[i].onChainRaceId != null ? chain[String(pools[i].onChainRaceId)] : null;
+    out.push({ symbol: meta.symbol, resource: meta.resource, total: oc ? parseFloat(oc.totalPool) || 0 : 0, stakes: oc?.horseStakes || {} });
+  }
+  return out;
+}
+
 function persist() {
   return saveState(todaysCard, raceHistory);
 }
@@ -668,7 +685,8 @@ cron.schedule("*/30 * * * * *", async () => {
         await persist();
         if (!announcedResult.has(race.raceId)) {
           announcedResult.add(race.raceId);
-          notifyResult(meeting.course, race, { ...result, nonRunners }, race.isTokenPool ? null : onchain?.totalPool);
+          const main = findRace(race.raceId, { includeHistory: true })?.race || race;
+          notifyResult(meeting.course, race, { ...result, nonRunners }, await poolSummary(main));
         }
         dmRaceEvent("result", meeting.course, race, { result: { ...result, nonRunners } });
       } catch (err) {
@@ -758,6 +776,7 @@ initBot({
   metaFor,
   poolsOf,
   extraPoolSymbols: (raceId) => extraPoolsFor(raceId).map(r => poolConfig().meta?.[r]?.symbol || "TOKEN"),
+  poolSummary,
   raceLabel: (onChainId) => {
     for (const m of allMeetings()) for (const r of m.races) for (const p of poolsOf(r)) {
       if (p.onChainRaceId != null && String(p.onChainRaceId) === String(onChainId)) return `${r.time} ${m.course}`;
