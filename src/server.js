@@ -13,6 +13,8 @@ import {
   readRaces, readRace, getRacesKvStore, getOracleXrdBalance
 } from "./oracle.js";
 import { saveState, loadState } from "./persistence.js";
+import { notifyCard, notifyRaceOpened, notifyResult, notifyFinalized, notifyCancelled, alertAdmin } from "./notify.js";
+import { updateLeaderboard, getLeaderboard } from "./leaderboard.js";
 
 process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
 
@@ -175,6 +177,8 @@ async function ensureOnChainRace(race) {
     race.pendingCreateIntent = null;
     await persist();
     console.log(`[create] on-chain race ${race.onChainRaceId} for ${race.raceId} (${race.date} ${race.time})`);
+    const m = findRace(race.raceId, { includeHistory: true })?.meeting;
+    notifyRaceOpened(m?.course || "", race);
     return race;
   });
 }
@@ -202,30 +206,54 @@ function poolResponse(race, onchain) {
   };
 }
 
+// A race nobody has bet on yet is not on-chain (saves fees). The UI
+// still lets people bet: the first bet opens it via POST /open.
 const NOT_TRACKED = (race) => ({
   onChainRaceId: null, status: "NotTracked", totalPool: "0", finalizedPool: "0",
   refundPool: "0", refundAll: false, horseStakes: {}, nonRunners: [], result: null,
-  closeTime: null, serverTimeNow: nowSec(), reason: race?.createBlockedReason || null
+  closeTime: race ? ukLocalTimeToUnixSeconds(race.date, race.time) - 60 : null,
+  serverTimeNow: nowSec(), reason: race?.createBlockedReason || null
 });
 
-app.get("/api/races/:raceId/pool", expensiveLimiter, async (req, res) => {
+// Read-only: never creates anything on-chain.
+app.get("/api/races/:raceId/pool", async (req, res) => {
   try {
-    const noCreate = req.query.noCreate === "true";
-    const found = findRace(req.params.raceId, { includeHistory: noCreate });
-    if (!found) return res.status(404).json({ error: "Race not found in today's card" });
+    const found = findRace(req.params.raceId, { includeHistory: true });
+    if (!found) return res.status(404).json({ error: "Race not found" });
     const race = found.race;
-
-    if (!noCreate) await ensureOnChainRace(race);
     if (!race.onChainRaceId) return res.json(NOT_TRACKED(race));
-
     const onchain = await readRace(race.onChainRaceId);
-    if (!onchain) return res.status(404).json({ error: "Race not found on-chain yet, try again shortly" });
+    if (!onchain) return res.json(NOT_TRACKED(race));
     res.json(poolResponse(race, onchain));
   } catch (err) {
     console.error("[api] pool error:", err.message);
     res.status(500).json({ error: "Could not load pool right now" });
   }
 });
+
+// Called by the UI right before a user's first bet on a race: opens
+// the race on-chain (costs the server a small fee, once per race).
+app.post("/api/races/:raceId/open", expensiveLimiter, async (req, res) => {
+  try {
+    const found = findRace(req.params.raceId);
+    if (!found) return res.status(404).json({ error: "Race not found in today's card" });
+    const race = found.race;
+    await ensureOnChainRace(race);
+    if (!race.onChainRaceId) {
+      const reason = race.pendingCreateIntent
+        ? "This race is being opened right now — try again in a few seconds."
+        : `This race can't be opened for betting${race.createBlockedReason ? ` (${race.createBlockedReason})` : ""}.`;
+      return res.status(409).json({ error: reason });
+    }
+    const onchain = await readRace(race.onChainRaceId);
+    res.json(onchain ? poolResponse(race, onchain) : { onChainRaceId: race.onChainRaceId, status: "Open" });
+  } catch (err) {
+    console.error("[api] open error:", err.message);
+    res.status(500).json({ error: "Could not open this race right now, please try again." });
+  }
+});
+
+app.get("/api/leaderboard", (req, res) => res.json(getLeaderboard()));
 
 app.get("/api/onchain/race/:onChainRaceId/pool", async (req, res) => {
   try {
@@ -406,9 +434,11 @@ async function refreshTodaysCard() {
   }
   const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
   raceHistory = raceHistory.filter(m => m.races.some(r => new Date(`${r.date}T00:00:00Z`).getTime() >= cutoff));
+  const isNewDay = oldDate !== newDate;
   todaysCard = newCard;
   await persist();
   console.log(`[card] loaded ${todaysCard.length} meetings`);
+  if (isNewDay) notifyCard(todaysCard);
 
   if (EAGER_CREATE) {
     for (const meeting of todaysCard) {
@@ -453,6 +483,7 @@ async function cancelRace(meeting, race, reason) {
     race.cancelled = true;
     race.cancelReason = reason;
     console.warn(`[cancel] race ${race.onChainRaceId} (${meeting.course} ${race.time}) cancelled: ${reason} — bettors can claim refunds`);
+    notifyCancelled(meeting.course, race, reason.split(":")[0]);
   } catch (err) {
     console.error(`[cancel] FAILED for race ${race.onChainRaceId}:`, err.message);
     const onchain = await readRace(race.onChainRaceId).catch(() => null);
@@ -514,6 +545,7 @@ cron.schedule("*/30 * * * * *", async () => {
         race.resultSubmittedAt = Date.now();
         race.submittedResult = { ...result, nonRunners };
         await persist();
+        notifyResult(meeting.course, race, { ...result, nonRunners }, onchain?.totalPool);
       } catch (err) {
         if (err.message && err.message.includes("CommittedFailure")) {
           console.error(`[result] REJECTED on-chain for ${meeting.course} ${race.time}: ${err.message}`);
@@ -549,6 +581,7 @@ cron.schedule("*/2 * * * *", async () => {
         await submitFinalize(race.onChainRaceId);
         race.finalized = true;
         console.log(`[finalize] race ${race.onChainRaceId} (${meeting.course} ${race.time}) finalized`);
+        notifyFinalized(meeting.course, race);
       } catch (err) {
         console.error(`[finalize] failed for race ${race.onChainRaceId}:`, err.message);
         const onchain = await readRace(race.onChainRaceId).catch(() => null);
@@ -568,18 +601,24 @@ cron.schedule("*/2 * * * *", async () => {
 cron.schedule("15 * * * *", async () => {
   try {
     const bal = await getOracleXrdBalance();
-    if (bal < 100) console.warn(`[balance] ⚠️  oracle account low on XRD: ${bal.toFixed(2)} — top it up!`);
+    if (bal < 100) {
+      console.warn(`[balance] ⚠️  oracle account low on XRD: ${bal.toFixed(2)} — top it up!`);
+      alertAdmin(`Server account low on XRD: <b>${bal.toFixed(2)}</b> — top it up: <code>${ORACLE_ACCOUNT}</code>`);
+    }
     else console.log(`[balance] oracle XRD: ${bal.toFixed(2)}`);
   } catch (err) {
     console.error("[balance] check failed:", err.message);
   }
 });
 
+cron.schedule("*/5 * * * *", () => updateLeaderboard());
+
 // ---------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------
 
 (async () => {
+  updateLeaderboard();
   try {
     await getRacesKvStore();
   } catch (err) {

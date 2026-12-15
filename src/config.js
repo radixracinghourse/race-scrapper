@@ -30,10 +30,14 @@ function required(name) {
   return v;
 }
 
+// Strict: the whole value must be ONE bech32m address — catches values
+// corrupted by copy/paste (two addresses glued together, stray spaces,
+// wrapped lines).
 function address(name, prefix) {
   const v = required(name);
-  if (!v.startsWith(`${prefix}_${HRP}`)) {
-    throw new Error(`${name}=${v} is not a ${NETWORK} ${prefix} address (expected ${prefix}_${HRP}...)`);
+  const re = new RegExp(`^${prefix}_${HRP}[02-9ac-hj-np-z]{20,90}$`);
+  if (!re.test(v)) {
+    throw new Error(`${name}="${v}" is not a single valid ${NETWORK} ${prefix} address (expected ${prefix}_${HRP}...)`);
   }
   return v;
 }
@@ -42,10 +46,22 @@ export const COMPONENT = address("RACE_MARKET_COMPONENT", "component");
 export const ORACLE_ACCOUNT = address("ORACLE_ACCOUNT", "account");
 export const OPERATOR_BADGE = address("OPERATOR_BADGE", "resource");
 export const ORACLE_BADGE = address("ORACLE_BADGE", "resource");
-export const TOTE_RESOURCE = (process.env.TOTE_RESOURCE || XRD_BY_NETWORK[NETWORK]).trim();
-if (!TOTE_RESOURCE.startsWith(`resource_${HRP}`)) {
-  throw new Error(`TOTE_RESOURCE=${TOTE_RESOURCE} is not a ${NETWORK} resource address`);
-}
+if (!process.env.TOTE_RESOURCE) process.env.TOTE_RESOURCE = XRD_BY_NETWORK[NETWORK];
+export const TOTE_RESOURCE = address("TOTE_RESOURCE", "resource");
+
+// Accounts never shown on the leaderboard (owner, team wallets...).
+export const LEADERBOARD_EXCLUDE = new Set(
+  (process.env.LEADERBOARD_EXCLUDE || "").split(",").map(s => s.trim()).filter(Boolean)
+);
+
+export const SITE_URL = (process.env.SITE_URL || "https://radixarena.lol").replace(/\/$/, "");
+
+// Optional Telegram announcements.
+export const TELEGRAM = {
+  token: (process.env.TELEGRAM_BOT_TOKEN || "").trim(),
+  chatId: (process.env.TELEGRAM_CHAT_ID || "").trim(),
+  adminChatId: (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim()
+};
 
 const pk = required("ORACLE_PRIVATE_KEY");
 if (!/^[0-9a-fA-F]{64}$/.test(pk)) throw new Error("ORACLE_PRIVATE_KEY must be 64 hex characters");

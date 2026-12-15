@@ -74,3 +74,24 @@ export async function loadState() {
     return { todaysCard: null, raceHistory: [] };
   }
 }
+
+// Generic JSON helpers (used by the leaderboard). No-ops without Upstash.
+export async function saveJson(key, value) {
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
+  try {
+    await upstashCommand("SET", key, JSON.stringify(value));
+  } catch (err) {
+    console.error(`[persistence] saveJson ${key} failed:`, err.message);
+  }
+}
+
+export async function loadJson(key) {
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) return null;
+  try {
+    const raw = await upstashCommand("GET", key);
+    return raw ? JSON.parse(raw) : null;
+  } catch (err) {
+    console.error(`[persistence] loadJson ${key} failed:`, err.message);
+    return null;
+  }
+}
