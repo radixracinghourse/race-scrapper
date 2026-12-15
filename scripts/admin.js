@@ -30,9 +30,11 @@ switch (cmd) {
   case "races": {
     const cfg = await refreshPools();
     for (const r of await todaysRaces()) {
-      const extra = extraPoolsFor(r.raceId).map(x => cfg.meta?.[x]?.symbol || "TOKEN");
-      console.log(`${r.time}  ${r.course.padEnd(22)}  raceId=${r.raceId}${r.onChainRaceId != null ? `  onChain=${r.onChainRaceId}` : ""}${extra.length ? `  +pools: ${extra.join(",")}` : ""}`);
+      const event = ((cfg.byRace || {})[String(r.raceId)] || []).map(x => cfg.meta?.[x]?.symbol || "TOKEN");
+      console.log(`${r.time}  ${r.course.padEnd(22)}  raceId=${r.raceId}${r.onChainRaceId != null ? `  onChain=${r.onChainRaceId}` : ""}${event.length ? `  event pool: ${event.join(",")}` : ""}`);
     }
+    const all = (cfg.all || []).map(x => cfg.meta?.[x]?.symbol || "TOKEN");
+    if (all.length) console.log(`\nPools on every race: XRD, ${all.join(", ")}`);
     break;
   }
   case "race":

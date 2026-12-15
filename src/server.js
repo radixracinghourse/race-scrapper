@@ -219,8 +219,9 @@ app.get("/api/races/today", (req, res) => {
     ...m,
     races: m.races.map(r => {
       const extra = extraPoolsFor(r.raceId);
+      const global = new Set(poolConfig().all || []);
       return extra.length
-        ? { ...r, extraPools: extra.map(res => ({ resource: res, symbol: meta[res]?.symbol || "TOKEN" })) }
+        ? { ...r, extraPools: extra.map(res => ({ resource: res, symbol: meta[res]?.symbol || "TOKEN", scope: global.has(res) ? "all" : "race" })) }
         : r;
     })
   })));
@@ -291,6 +292,14 @@ app.get("/api/races/:raceId/pool", async (req, res) => {
 
 // Called by the UI right before a user's first bet on a race: opens
 // the race on-chain (costs the server a small fee, once per race).
+// Tokens that have a pool on EVERY race (the site-wide pool selector).
+app.get("/api/pools", async (req, res) => {
+  const cfg = poolConfig();
+  res.json({
+    global: (cfg.all || []).map(r => ({ resource: r, symbol: cfg.meta?.[r]?.symbol || "TOKEN", divisibility: cfg.meta?.[r]?.divisibility ?? 18 }))
+  });
+});
+
 // All pools of a race (XRD + extra tokens), for the pool picker cards.
 app.get("/api/races/:raceId/pools", async (req, res) => {
   try {
