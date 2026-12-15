@@ -109,9 +109,9 @@ export async function updateLeaderboard() {
         for (const t of list) if (data[t.id] && t.raceId === undefined) Object.assign(t, data[t.id]);
       }
     }
-    // keep only the last 3 UK days of daily stats
+    // keep the last 9 UK days of daily stats (enough for a full week)
     const days = Object.keys(lb.daily || {}).sort();
-    for (const d of days.slice(0, Math.max(0, days.length - 3))) delete lb.daily[d];
+    for (const d of days.slice(0, Math.max(0, days.length - 9))) delete lb.daily[d];
     lb.updatedAt = new Date().toISOString();
     await saveJson(KEY, lb);
   } catch (err) {
@@ -163,4 +163,71 @@ export function getAccountHistory(account) {
     tickets,
     updatedAt: lb.updatedAt
   };
+}
+
+// Monday (UK) of the week containing `date` (YYYY-MM-DD).
+export function weekStart(date = ukDate()) {
+  const d = new Date(`${date}T12:00:00Z`);
+  const dow = (d.getUTCDay() + 6) % 7; // Mon=0
+  d.setUTCDate(d.getUTCDate() - dow);
+  return d.toISOString().slice(0, 10);
+}
+
+// Weekly leaderboard (Mon–Sun, UK days), XRD races.
+export function getWeeklyStats(limit = 10, start = weekStart()) {
+  const end = new Date(`${start}T12:00:00Z`);
+  end.setUTCDate(end.getUTCDate() + 6);
+  const endStr = end.toISOString().slice(0, 10);
+  const agg = {};
+  for (const [day, accounts] of Object.entries(lb.daily || {})) {
+    if (day < start || day > endStr) continue;
+    for (const [account, a] of Object.entries(accounts)) {
+      const x = (agg[account] ||= { wagered: 0, returned: 0, bets: 0 });
+      x.wagered += a.wagered; x.returned += a.returned; x.bets += a.bets;
+    }
+  }
+  const rows = Object.entries(agg).map(([account, a]) => ({
+    account, wagered: +a.wagered.toFixed(6), returned: +a.returned.toFixed(6),
+    net: +(a.returned - a.wagered).toFixed(6), bets: a.bets
+  }));
+  return {
+    weekStart: start, weekEnd: endStr,
+    volume: rows.reduce((s, r) => s + r.wagered, 0),
+    players: rows.filter(r => r.bets > 0).length,
+    topWinners: rows.filter(r => r.net > 0).sort((a, b) => b.net - a.net).slice(0, limit),
+    topVolume: rows.filter(r => r.wagered > 0).sort((a, b) => b.wagered - a.wagered).slice(0, limit)
+  };
+}
+
+// "Smart money": which horses the all-time top winners backed in a race.
+// Returns { horseId: numberOfTopPlayers }.
+export function getSmartMoney(onChainRaceId, topN = 10) {
+  const top = Object.entries(lb.accounts)
+    .map(([account, a]) => ({ account, net: a.returned - a.wagered }))
+    .filter(r => r.net > 0)
+    .sort((a, b) => b.net - a.net)
+    .slice(0, topN);
+  const out = {};
+  for (const { account } of top) {
+    const horses = new Set(((lb.tickets || {})[account] || [])
+      .filter(t => String(t.raceId) === String(onChainRaceId) && t.horseId !== undefined)
+      .map(t => String(t.horseId)));
+    for (const h of horses) out[h] = (out[h] || 0) + 1;
+  }
+  return out;
+}
+
+// Unclaimed tickets in one race, grouped by account (for DM alerts).
+export function ticketsInRace(onChainRaceId) {
+  const out = {};
+  for (const [account, list] of Object.entries(lb.tickets || {})) {
+    const mine = list.filter(t => String(t.raceId) === String(onChainRaceId) && !t.claimedAt);
+    if (mine.length) out[account] = mine;
+  }
+  return out;
+}
+
+// Unclaimed tickets of one account (for /mybets).
+export function openTicketsOf(account) {
+  return ((lb.tickets || {})[account] || []).filter(t => !t.claimedAt && t.raceId !== undefined).reverse();
 }

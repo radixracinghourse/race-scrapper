@@ -66,7 +66,7 @@ function u64(n) {
 
 // NOTE: create_race MUST stay the 3rd instruction (index 2) — the race
 // id is read from that instruction's output in getCreateRaceIdFromReceipt.
-function buildCreateRaceManifest(horseNumbers, closeTimeUnix) {
+function buildCreateRaceManifest(horseNumbers, closeTimeUnix, paymentResource = TOTE_RESOURCE) {
   if (!Number.isInteger(closeTimeUnix)) throw new Error(`Invalid close time: ${closeTimeUnix}`);
   return [
     lockFee(),
@@ -76,7 +76,7 @@ function buildCreateRaceManifest(horseNumbers, closeTimeUnix) {
     "create_race"
     Array<U8>(${horseNumbers.map(u8).join(", ")})
     ${closeTimeUnix}i64
-    Address("${TOTE_RESOURCE}")
+    Address("${paymentResource}")
 ;`,
     depositRest()
   ].join("\n");
@@ -197,8 +197,8 @@ export async function getTxStatus(intentHash) {
 // Returns { intentHash } immediately after submission so the caller
 // can persist it BEFORE waiting (prevents duplicate races if the
 // server restarts while waiting).
-export async function submitCreateRaceAsync(horseNumbers, closeTimeUnix) {
-  const intentHash = await buildAndSubmit(buildCreateRaceManifest(horseNumbers, closeTimeUnix));
+export async function submitCreateRaceAsync(horseNumbers, closeTimeUnix, paymentResource) {
+  const intentHash = await buildAndSubmit(buildCreateRaceManifest(horseNumbers, closeTimeUnix, paymentResource));
   return { intentHash };
 }
 
@@ -304,6 +304,7 @@ function parseRaceEntry(entry) {
     horseStakes,
     nonRunners,
     status: get("status")?.variant_name,
+    paymentResource: get("payment_resource")?.value,
     closeTime: Number(get("close_time")?.value ?? 0),
     result: r ? { first: r[0], second: r[1], third: r[2] } : null
   };
@@ -369,11 +370,39 @@ export async function readReceipts(ids) {
         const fields = nft?.data?.programmatic_json?.fields;
         if (!fields) continue;
         const get = (n) => fields.find(f => f.field_name === n)?.value;
-        out[nft.non_fungible_id] = { raceId: String(get("race_id")), horseId: Number(get("horse_id")), stake: get("stake") };
+        out[nft.non_fungible_id] = {
+          raceId: String(get("race_id")), horseId: Number(get("horse_id")),
+          stake: get("stake"), paymentResource: get("payment_resource")
+        };
       }
     } catch (err) {
       console.warn("[oracle] readReceipts failed:", err.message);
     }
   }
   return out;
+}
+
+// Token metadata (symbol, name, icon, divisibility), cached.
+const tokenMetaCache = new Map();
+export async function getTokenMeta(resource) {
+  if (tokenMetaCache.has(resource)) return tokenMetaCache.get(resource);
+  const res = await gateway.state.innerClient.stateEntityDetails({
+    stateEntityDetailsRequest: { addresses: [resource], opt_ins: { explicit_metadata: ["symbol", "name", "icon_url"] } }
+  });
+  const item = res.items?.[0];
+  if (!item) throw new Error(`Unknown resource ${resource}`);
+  const md = {};
+  for (const m of item.explicit_metadata?.items || item.metadata?.items || []) {
+    md[m.key] = m.value?.typed?.value ?? null;
+  }
+  const meta = {
+    resource,
+    fungible: item.details?.type === "FungibleResource",
+    divisibility: item.details?.divisibility ?? 18,
+    symbol: (md.symbol || md.name || "TOKEN").toString().slice(0, 12),
+    name: md.name || md.symbol || "Token",
+    iconUrl: md.icon_url || null
+  };
+  tokenMetaCache.set(resource, meta);
+  return meta;
 }

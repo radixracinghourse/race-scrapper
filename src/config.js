@@ -56,6 +56,10 @@ export const LEADERBOARD_EXCLUDE = new Set(
 
 export const EXPLORER_URL = IS_MAINNET ? "https://dashboard.radixdlt.com" : "https://stokenet-dashboard.radixdlt.com";
 
+// Shown on the weekly leaderboard and in the weekly bot post, e.g.
+// "Top 3 weekly winners share 50% of this week's platform fees".
+export const WEEKLY_PRIZE_TEXT = (process.env.WEEKLY_PRIZE_TEXT || "").trim();
+
 export const SITE_URL = (process.env.SITE_URL || "https://radixarena.lol").replace(/\/$/, "");
 
 // Optional Telegram announcements.

@@ -10,8 +10,10 @@
 //
 // Everything is best-effort: Telegram problems never affect betting
 // or settlement.
-import { TELEGRAM, SITE_URL, IS_MAINNET, EXPLORER_URL } from "./config.js";
-import { announce, keyboard, siteLink, raceLink } from "./notify.js";
+import crypto from "node:crypto";
+import { TELEGRAM, IS_MAINNET, EXPLORER_URL, NETWORK_NAME, COMPONENT, WEEKLY_PRIZE_TEXT } from "./config.js";
+import { announce, send, keyboard, siteLink, raceLink } from "./notify.js";
+import { loadJson, saveJson } from "./persistence.js";
 
 let deps = null; // { getMeetings, readRaces, closeTimeOf, getLeaderboard, getDailyStats }
 const stakeSnapshots = new Map(); // onChainRaceId -> { horse: amount }
@@ -24,7 +26,90 @@ const short = (a) => (a.length > 24 ? `${a.slice(0, 12)}…${a.slice(-6)}` : a);
 const acctLink = (a) => `<a href="${EXPLORER_URL}/account/${a}">${esc(short(a))}</a>`;
 const nowSec = () => Math.floor(Date.now() / 1000);
 
-export function initBot(d) { deps = d; }
+export function initBot(d) { deps = d; loadLinks(); }
+
+// ---------------------------------------------------------------
+// Wallet <-> Telegram links for personal DM alerts.
+// All bet data is public on-chain, so linking needs no signature:
+// the worst a wrong link does is send someone public info.
+// ---------------------------------------------------------------
+const LINKS_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:tg-links`;
+let links = {};             // account -> [chatId]
+const linkCodes = new Map(); // code -> { account, expires }
+let botUsername = null;
+
+async function loadLinks() {
+  const saved = await loadJson(LINKS_KEY);
+  if (saved && typeof saved === "object") links = saved;
+}
+const saveLinks = () => saveJson(LINKS_KEY, links);
+
+export function chatsFor(account) { return links[account] || []; }
+
+function linkAccount(chatId, account) {
+  const list = (links[account] ||= []);
+  if (!list.includes(chatId)) list.push(chatId);
+  saveLinks();
+}
+
+function unlinkChat(chatId) {
+  for (const [acc, list] of Object.entries(links)) {
+    links[acc] = list.filter(c => c !== chatId);
+    if (!links[acc].length) delete links[acc];
+  }
+  saveLinks();
+}
+
+const accountsOf = (chatId) => Object.entries(links).filter(([, l]) => l.includes(chatId)).map(([a]) => a);
+
+// Short one-time code for the website's "Get DM alerts" button
+// (Telegram start parameters are limited to 64 characters).
+export function createLinkCode(account) {
+  const code = crypto.randomBytes(6).toString("hex");
+  linkCodes.set(code, { account, expires: Date.now() + 15 * 60 * 1000 });
+  for (const [c, v] of linkCodes) if (v.expires < Date.now()) linkCodes.delete(c);
+  return { code, url: botUsername ? `https://t.me/${botUsername}?start=link_${code}` : null };
+}
+
+export const getBotUsername = () => botUsername;
+
+async function dm(account, html, markup) {
+  for (const chatId of chatsFor(account)) await send(chatId, html + (IS_MAINNET ? "" : " <i>(testnet)</i>"), markup);
+}
+
+async function symbolOf(resource) {
+  try { return (await deps.metaFor(resource)).symbol; } catch { return "XRD"; }
+}
+
+const PLACE = { 1: "🥇 1st", 2: "🥈 2nd", 3: "🥉 3rd" };
+
+// 🔔 personal alerts, called by the server on race events
+export async function dmRaceEvent(kind, course, race, extra = {}) {
+  if (!deps || !TELEGRAM.token || !race.onChainRaceId) return;
+  const byAccount = deps.ticketsInRace(race.onChainRaceId);
+  for (const [account, tickets] of Object.entries(byAccount)) {
+    if (!chatsFor(account).length) continue;
+    const sym = await symbolOf(tickets[0].paymentResource);
+    const horses = [...new Set(tickets.map(t => t.horseId))];
+    const title = `<b>${esc(race.time)} ${esc(course)}</b>`;
+    if (kind === "off") {
+      await dm(account, `🏁 ${title} is off!\nYou're on №${horses.join(", №")}. Good luck! 🍀`, null);
+    } else if (kind === "result") {
+      const r = extra.result;
+      const pos = (h) => (h === r.first ? 1 : h === r.second ? 2 : h === r.third ? 3 : 0);
+      const lines = horses.map(h => {
+        if ((r.nonRunners || []).includes(h)) return `№${h} — non-runner, refunded`;
+        const p = pos(h);
+        return p ? `№${h} — ${PLACE[p]} ✅` : `№${h} — unplaced`;
+      });
+      await dm(account, `📣 Result for ${title}\n${lines.join("\n")}\n⏳ Payouts unlock in 10 minutes.`, null);
+    } else if (kind === "settled") {
+      await dm(account, `💸 ${title} is settled — claim your ${sym} now.`, keyboard([[["💸 Claim now", siteLink()]]]));
+    } else if (kind === "cancelled") {
+      await dm(account, `↩️ ${title} was cancelled — your ${sym} is refundable in full.`, keyboard([[["↩️ Get my refund", siteLink()]]]));
+    }
+  }
+}
 export const botEnabled = () => Boolean(TELEGRAM.token);
 
 function favourite(stakes, total) {
@@ -56,6 +141,13 @@ export async function watchTick() {
     for (const { meeting, race, close } of all) {
       const pool = race.onChainRaceId ? pools[String(race.onChainRaceId)] : null;
       const total = pool ? parseFloat(pool.totalPool) : 0;
+      const sym = pool ? await symbolOf(pool.paymentResource) : (deps.tokenRaceFor(race.raceId)?.symbol || "XRD");
+
+      // 🏁 personal "your race is off" DMs
+      if (race.onChainRaceId && close <= now && close > now - 90 && !countdownSent.has(`${race.raceId}:off`)) {
+        countdownSent.add(`${race.raceId}:off`);
+        dmRaceEvent("off", meeting.course, race);
+      }
 
       // 🎯 live bets
       if (pool) {
@@ -68,13 +160,13 @@ export async function watchTick() {
           const lines = [];
           for (const [h, v] of Object.entries(cur)) {
             const delta = parseFloat(v) - parseFloat(prev[h] || 0);
-            if (delta > 0 && delta >= TELEGRAM.minBetAlert) lines.push(`+${fmt(delta)} XRD on №${h}`);
+            if (delta > 0 && delta >= TELEGRAM.minBetAlert) lines.push(`+${fmt(delta)} ${sym} on №${h}`);
           }
           if (lines.length) {
             const fav = favourite(cur, total);
             await announce(
               `🎯 <b>NEW BETS · ${esc(race.time)} ${esc(meeting.course)}</b>\n${lines.join("\n")}\n━━━━━━━━━━━━━━\n` +
-              `💰 Pool: <b>${fmt(total)} XRD</b>${fav ? `\n⭐ Favourite: №${fav.horse} (${fav.pct}% of pool)` : ""}`,
+              `💰 Pool: <b>${fmt(total)} ${sym}</b>${fav ? `\n⭐ Favourite: №${fav.horse} (${fav.pct}% of pool)` : ""}`,
               keyboard([[["🏇 Bet on this race", raceLink(race.raceId)]]])
             );
           }
@@ -90,11 +182,14 @@ export async function watchTick() {
         if (!TELEGRAM.countdownAll && !(total > 0)) continue;
         countdownSent.add(key);
         const fav = pool ? favourite(pool.horseStakes, total) : null;
+        const smart = race.onChainRaceId ? Object.entries(deps.getSmartMoney(race.onChainRaceId)).sort((a, b) => b[1] - a[1])[0] : null;
         await announce(
           `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
+          (sym !== "XRD" ? `🪙 Token race — bets in <b>${esc(sym)}</b>\n` : "") +
           (total > 0
-            ? `💰 Pool: <b>${fmt(total)} XRD</b> · ${fav.backed} horses backed\n⭐ Favourite: №${fav.horse} (${fav.pct}%)`
-            : `No bets yet — be the first to set the odds! 🚀`),
+            ? `💰 Pool: <b>${fmt(total)} ${sym}</b> · ${fav.backed} horses backed\n⭐ Favourite: №${fav.horse} (${fav.pct}%)`
+            : `No bets yet — be the first to set the odds! 🚀`) +
+          (smart ? `\n🧠 Smart money: №${smart[0]} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : ""),
           keyboard([[["⚡ Bet now", raceLink(race.raceId)]]])
         );
       }
@@ -197,6 +292,22 @@ export async function leaderboardPost() {
 
 const MEDALS = ["🥇", "🥈", "🥉", "4.", "5."];
 
+function weeklyText(final) {
+  const w = deps.getWeeklyStats(5);
+  const win = w.topWinners.map((r, i) => `${MEDALS[i]} ${acctLink(r.account)} · <b>+${fmt(r.net)} XRD</b>`).join("\n") || "No winners yet";
+  const vol = w.topVolume.map((r, i) => `${MEDALS[i]} ${acctLink(r.account)} · <b>${fmt(r.wagered)} XRD</b>`).join("\n") || "No bets yet";
+  return `🗓 <b>${final ? "WEEKLY CHAMPIONS" : "THIS WEEK"} · ${w.weekStart} → ${w.weekEnd}</b>\n━━━━━━━━━━━━━━\n` +
+    `💰 Volume: <b>${fmt(w.volume)} XRD</b> · 👥 ${w.players} players\n\n<b>Top winners</b>\n${win}\n\n<b>Top volume</b>\n${vol}` +
+    (WEEKLY_PRIZE_TEXT ? `\n━━━━━━━━━━━━━━\n🎁 ${esc(WEEKLY_PRIZE_TEXT)}` : "");
+}
+
+// 🗓 Sunday evening weekly champions post
+export async function weeklyPost() {
+  if (!deps || !TELEGRAM.token || !TELEGRAM.chatId) return;
+  if (!(deps.getWeeklyStats(1).volume > 0)) return;
+  await announce(weeklyText(true), keyboard([[["🏆 Leaderboard", siteLink("#leaders")]]]));
+}
+
 function cmdTop() {
   const lb = deps.getLeaderboard(5);
   const w = lb.topWinners.map((r, i) => `${MEDALS[i]} ${acctLink(r.account)} · <b>+${fmt(r.net)} XRD</b>`).join("\n") || "No winners yet";
@@ -220,26 +331,84 @@ On-chain horse racing pools on Radix.
 ━━━━━━━━━━━━━━
 /next — next 3 races & pools
 /races — all remaining races today
-/top — leaderboard
-/today — today's volume`;
+/top — all-time leaderboard
+/week — this week's leaderboard
+/today — today's volume
+━━━━━━━━━━━━━━
+<b>Personal alerts</b> (in a private chat with me):
+/link &lt;your account address&gt; — get DMs when your races start, results and payouts
+/mybets — your open tickets
+/unlink — stop alerts`;
+
+const isAccount = (a) => /^account_(rdx|tdx_2_)1[02-9ac-hj-np-z]{20,90}$/.test(a || "");
+
+async function cmdMyBets(chatId) {
+  const accounts = accountsOf(chatId);
+  if (!accounts.length) return { text: "No wallet linked yet. Send <code>/link &lt;your account address&gt;</code>.", markup: null };
+  const lines = [];
+  for (const acc of accounts) {
+    const open = deps.openTicketsOf(acc);
+    for (const t of open.slice(0, 15)) {
+      const label = deps.raceLabel(t.raceId);
+      lines.push(`🎟 ${esc(label)} — №${t.horseId} · ${fmt(t.stake)} ${await symbolOf(t.paymentResource)}`);
+    }
+  }
+  return {
+    text: lines.length ? `🎟 <b>YOUR OPEN TICKETS</b>\n━━━━━━━━━━━━━━\n${lines.join("\n")}` : "No open tickets right now.",
+    markup: keyboard([[["📋 Open My Bets", siteLink()]]])
+  };
+}
 
 export async function handleUpdate(update) {
   const msg = update?.message;
   const text = msg?.text?.trim();
   if (!deps || !text || !text.startsWith("/")) return;
-  const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
+  const parts = text.split(/\s+/);
+  const cmd = parts[0].split("@")[0].toLowerCase();
+  const isPrivate = msg.chat.type === "private";
+  const chatId = msg.chat.id;
   let out;
+
+  // Personal alert commands only work in a private chat.
+  if (["/link", "/unlink", "/mybets"].includes(cmd) || (cmd === "/start" && parts[1]?.startsWith("link_"))) {
+    if (!isPrivate) {
+      return reply(chatId, "For personal alerts, open a private chat with me 👇",
+        botUsername ? keyboard([[["💬 Open private chat", `https://t.me/${botUsername}`]]]) : null);
+    }
+    if (cmd === "/start") {
+      const entry = linkCodes.get(parts[1].slice(5));
+      if (!entry || entry.expires < Date.now()) return reply(chatId, "That link has expired — tap “Get DM alerts” on the website again.");
+      linkCodes.delete(parts[1].slice(5));
+      linkAccount(chatId, entry.account);
+      return reply(chatId, `✅ Linked <code>${esc(entry.account)}</code>\nYou'll get a DM when your races start, results are in, and payouts are ready.\n/unlink to stop.`);
+    }
+    if (cmd === "/link") {
+      if (!isAccount(parts[1])) return reply(chatId, "Send it like this:\n<code>/link account_rdx1...</code>");
+      linkAccount(chatId, parts[1]);
+      return reply(chatId, `✅ Linked <code>${esc(parts[1])}</code>\nYou'll get a DM when your races start, results are in, and payouts are ready.\n/unlink to stop.`);
+    }
+    if (cmd === "/unlink") { unlinkChat(chatId); return reply(chatId, "🔕 Done — no more personal alerts."); }
+    if (cmd === "/mybets") { out = await cmdMyBets(chatId); return reply(chatId, out.text, out.markup); }
+  }
+
   if (cmd === "/next") out = await cmdNext(3);
   else if (cmd === "/races") out = await cmdNext(30);
   else if (cmd === "/top" || cmd === "/leaderboard") out = cmdTop();
   else if (cmd === "/today") out = cmdToday();
+  else if (cmd === "/week") out = { text: weeklyText(false), markup: keyboard([[["🏆 Leaderboard", siteLink("#leaders")]]]) };
   else if (cmd === "/start" || cmd === "/help") out = { text: HELP, markup: keyboard([[["🏇 Open Radix Arena", siteLink()]]]) };
   else return;
-  await reply(msg.chat.id, out.text, out.markup);
+  await reply(chatId, out.text, out.markup);
 }
 
 // Registers https://<railway-domain>/telegram/<secret> with Telegram.
 export async function registerWebhook() {
+  if (TELEGRAM.token) {
+    try {
+      const me = await (await fetch(`https://api.telegram.org/bot${TELEGRAM.token}/getMe`)).json();
+      botUsername = me?.result?.username || null;
+    } catch {}
+  }
   const domain = process.env.RAILWAY_PUBLIC_DOMAIN || process.env.PUBLIC_DOMAIN;
   if (!TELEGRAM.token || !TELEGRAM.webhookSecret || !domain) {
     if (TELEGRAM.token) console.log("[bot] commands disabled (need TELEGRAM_WEBHOOK_SECRET and a public domain)");
@@ -262,6 +431,9 @@ export async function registerWebhook() {
         { command: "races", description: "All remaining races today" },
         { command: "top", description: "Leaderboard" },
         { command: "today", description: "Today's volume" },
+        { command: "week", description: "This week's leaderboard" },
+        { command: "link", description: "Personal alerts for your wallet (private chat)" },
+        { command: "mybets", description: "Your open tickets (private chat)" },
         { command: "help", description: "How to use the bot" }
       ] })
     });
