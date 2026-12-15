@@ -4,13 +4,13 @@
 //   npm run admin -- race <onChainId>               on-chain state of a race
 //   npm run admin -- cancel <onChainId>             cancel a race (everyone refunded)
 //   npm run admin -- finalize <onChainId>           finalize after the dispute window
-//   npm run admin -- token-race list                show token races
-//   npm run admin -- token-race set <raceId> <resource_...>   race takes bets in that token
-//   npm run admin -- token-race clear <raceId>
+//   npm run admin -- pool list                               show extra token pools
+//   npm run admin -- pool add <raceId|all> <resource_...>    add a token pool card (one race, or every race)
+//   npm run admin -- pool remove <raceId|all> <resource_...>
 import { NETWORK_NAME, COMPONENT, ORACLE_ACCOUNT } from "../src/config.js";
 import { readRace, submitCancelRace, submitFinalize, getOracleXrdBalance, getRacesKvStore } from "../src/oracle.js";
 import { loadState } from "../src/persistence.js";
-import { setTokenRace, clearTokenRace, refreshTokenRaces } from "../src/tokens.js";
+import { addPool, removePool, refreshPools, extraPoolsFor, checkTokenSafety } from "../src/tokens.js";
 
 const [cmd, arg, arg2, arg3] = process.argv.slice(2);
 console.log(`network=${NETWORK_NAME}\ncomponent=${COMPONENT}\nserver=${ORACLE_ACCOUNT}\n`);
@@ -28,10 +28,10 @@ switch (cmd) {
     console.log("races KV store:", await getRacesKvStore());
     break;
   case "races": {
-    const tokens = await refreshTokenRaces();
+    const cfg = await refreshPools();
     for (const r of await todaysRaces()) {
-      const t = tokens[String(r.raceId)];
-      console.log(`${r.time}  ${r.course.padEnd(22)}  raceId=${r.raceId}${r.onChainRaceId != null ? `  onChain=${r.onChainRaceId}` : ""}${t ? `  TOKEN=${t.symbol}` : ""}`);
+      const extra = extraPoolsFor(r.raceId).map(x => cfg.meta?.[x]?.symbol || "TOKEN");
+      console.log(`${r.time}  ${r.course.padEnd(22)}  raceId=${r.raceId}${r.onChainRaceId != null ? `  onChain=${r.onChainRaceId}` : ""}${extra.length ? `  +pools: ${extra.join(",")}` : ""}`);
     }
     break;
   }
@@ -44,22 +44,31 @@ switch (cmd) {
   case "finalize":
     console.log("finalized, tx:", await submitFinalize(arg));
     break;
-  case "token-race": {
-    if (arg === "set") {
-      if (!arg2 || !arg3) { console.log("usage: token-race set <raceId> <resource_...>"); break; }
-      const race = (await todaysRaces()).find(r => String(r.raceId) === String(arg2));
-      if (!race) { console.log(`❌ raceId ${arg2} is not on today's card (see: npm run admin -- races)`); break; }
-      if (race.onChainRaceId != null) { console.log("❌ This race is already open on-chain in XRD — a token can only be set before the first bet."); break; }
-      const t = await setTokenRace(arg2, arg3);
-      console.log(`✅ ${race.time} ${race.course} now takes bets in ${t.symbol} (${t.name}). The bot will announce it within a minute.`);
-    } else if (arg === "clear") {
-      await clearTokenRace(arg2);
-      console.log(`✅ token removed from race ${arg2}`);
+  case "pool": {
+    if (arg === "add") {
+      if (!arg2 || !arg3) { console.log("usage: pool add <raceId|all> <resource_...> [--force]"); break; }
+      if (arg2 !== "all" && !(await todaysRaces()).some(r => String(r.raceId) === String(arg2))) {
+        console.log(`❌ raceId ${arg2} is not on today's card (see: npm run admin -- races)`); break;
+      }
+      const safety = await checkTokenSafety(arg3);
+      if (!safety.ok) {
+        console.log("⚠️  Token safety check:\n - " + safety.problems.join("\n - "));
+        if (!(safety.unknown && process.argv.includes("--force"))) {
+          console.log(safety.unknown ? "Run again with --force only if you trust this token." : "❌ Refused — winners might not be able to claim from this pool.");
+          break;
+        }
+      }
+      const meta = await addPool(arg2, arg3);
+      console.log(`✅ ${meta.symbol} pool added to ${arg2 === "all" ? "EVERY race" : `race ${arg2}`}. The bot announces it within a minute.`);
+    } else if (arg === "remove") {
+      if (!arg2 || !arg3) { console.log("usage: pool remove <raceId|all> <resource_...>"); break; }
+      await removePool(arg2, arg3);
+      console.log("✅ removed (pools that already have bets keep settling normally)");
     } else {
-      console.log(JSON.stringify(await refreshTokenRaces(), null, 2));
+      console.log(JSON.stringify(await refreshPools(), null, 2));
     }
     break;
   }
   default:
-    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | token-race list|set|clear");
+    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove");
 }

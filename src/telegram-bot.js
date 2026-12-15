@@ -133,19 +133,22 @@ export async function watchTick() {
   watching = true;
   try {
     const now = nowSec();
-    const all = todaysRaces().map(x => ({ ...x, close: deps.closeTimeOf(x.race) }))
+    // One entry per pool (XRD pool = the race itself, plus token pools).
+    const all = todaysRaces()
+      .flatMap(x => (deps.poolsOf ? deps.poolsOf(x.race) : [x.race]).map(p => ({ meeting: x.meeting, race: p, isMain: p === x.race })))
+      .map(x => ({ ...x, close: deps.closeTimeOf(x.race) }))
       .filter(x => x.close > now - 120);
     const onchainIds = all.filter(x => x.race.onChainRaceId).map(x => x.race.onChainRaceId);
     const pools = onchainIds.length ? await deps.readRaces(onchainIds) : {};
 
-    for (const { meeting, race, close } of all) {
+    for (const { meeting, race, close, isMain } of all) {
       const pool = race.onChainRaceId ? pools[String(race.onChainRaceId)] : null;
       const total = pool ? parseFloat(pool.totalPool) : 0;
-      const sym = pool ? await symbolOf(pool.paymentResource) : (deps.tokenRaceFor(race.raceId)?.symbol || "XRD");
+      const sym = pool ? await symbolOf(pool.paymentResource) : await symbolOf(race.paymentResource);
 
       // 🏁 personal "your race is off" DMs
-      if (race.onChainRaceId && close <= now && close > now - 90 && !countdownSent.has(`${race.raceId}:off`)) {
-        countdownSent.add(`${race.raceId}:off`);
+      if (race.onChainRaceId && close <= now && close > now - 90 && !countdownSent.has(`${race.onChainRaceId}:off`)) {
+        countdownSent.add(`${race.onChainRaceId}:off`);
         dmRaceEvent("off", meeting.course, race);
       }
 
@@ -167,15 +170,15 @@ export async function watchTick() {
             await announce(
               `🎯 <b>NEW BETS · ${esc(race.time)} ${esc(meeting.course)}</b>\n${lines.join("\n")}\n━━━━━━━━━━━━━━\n` +
               `💰 Pool: <b>${fmt(total)} ${sym}</b>${fav ? `\n⭐ Favourite: №${fav.horse} (${fav.pct}% of pool)` : ""}`,
-              keyboard([[["🏇 Bet on this race", raceLink(race.raceId)]]])
+              keyboard([[[sym === "XRD" ? "🏇 Bet on this race" : `🪙 Bet ${sym} on this race`, raceLink(race.raceId)]]])
             );
           }
         }
         stakeSnapshots.set(String(race.onChainRaceId), { ...cur });
       }
 
-      // ⏰ last call
-      for (const mins of TELEGRAM.countdownMinutes) {
+      // ⏰ last call (once per real race, from its XRD pool)
+      for (const mins of (isMain ? TELEGRAM.countdownMinutes : [])) {
         const key = `${race.raceId}:${mins}`;
         const secsLeft = close - now;
         if (countdownSent.has(key) || secsLeft > mins * 60 || secsLeft <= (mins - 1) * 60) continue;
@@ -189,7 +192,8 @@ export async function watchTick() {
           (total > 0
             ? `💰 Pool: <b>${fmt(total)} ${sym}</b> · ${fav.backed} horses backed\n⭐ Favourite: №${fav.horse} (${fav.pct}%)`
             : `No bets yet — be the first to set the odds! 🚀`) +
-          (smart ? `\n🧠 Smart money: №${smart[0]} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : ""),
+          (smart ? `\n🧠 Smart money: №${smart[0]} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : "") +
+          ((deps.extraPoolSymbols?.(race.raceId) || []).length ? `\n🪙 Also open: ${deps.extraPoolSymbols(race.raceId).join(", ")} pool` : ""),
           keyboard([[["⚡ Bet now", raceLink(race.raceId)]]])
         );
       }

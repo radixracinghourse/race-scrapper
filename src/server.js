@@ -22,8 +22,8 @@ import {
   initBot, watchTick, onPayout, dailyRecap, handleUpdate, registerWebhook, hourlyDigest, leaderboardPost,
   weeklyPost, dmRaceEvent, createLinkCode, getBotUsername
 } from "./telegram-bot.js";
-import { announce, keyboard, raceLink } from "./notify.js";
-import { refreshTokenRaces, tokenRaceFor, allTokenRaces, metaFor, isXrd } from "./tokens.js";
+import { announce, keyboard, raceLink, siteLink } from "./notify.js";
+import { refreshPools, poolConfig, extraPoolsFor, poolAllowed, metaFor, isXrd } from "./tokens.js";
 import { TELEGRAM, WEEKLY_PRIZE_TEXT } from "./config.js";
 
 process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
@@ -75,6 +75,23 @@ function findRace(raceId, { includeHistory = false } = {}) {
     if (found) return { meeting, race: found };
   }
   return null;
+}
+
+// A race's XRD pool is the race object itself; every extra token pool
+// is a child object with the same raceId/date/time/sourceUrl, stored in
+// race.tokenPools[resource]. All settlement code works on either.
+function poolOf(race, resource) {
+  if (isXrd(resource)) return race;
+  race.tokenPools ||= {};
+  return (race.tokenPools[resource] ||= {
+    raceId: race.raceId, date: race.date, time: race.time, title: race.title,
+    sourceUrl: race.sourceUrl, paymentResource: resource, isTokenPool: true
+  });
+}
+
+// The race plus all its token pools.
+function poolsOf(race) {
+  return [race, ...Object.values(race.tokenPools || {})];
 }
 
 function persist() {
@@ -135,7 +152,7 @@ async function getValidatedHorseNumbers(race) {
 
 async function ensureOnChainRace(race) {
   if (race.onChainRaceId) return race;
-  return withLock(`create:${race.raceId}`, async () => {
+  return withLock(`create:${race.raceId}:${race.paymentResource || "xrd"}`, async () => {
     if (race.onChainRaceId) return race;
 
     // Resume a creation that was submitted before (e.g. before a restart).
@@ -170,9 +187,7 @@ async function ensureOnChainRace(race) {
       return race;
     }
 
-    const token = tokenRaceFor(race.raceId);
-    const { intentHash } = await submitCreateRaceAsync(horseNumbers, closeTimeUnix, token?.resource);
-    race.paymentResource = token?.resource || null;
+    const { intentHash } = await submitCreateRaceAsync(horseNumbers, closeTimeUnix, race.paymentResource || undefined);
     race.pendingCreateIntent = intentHash;
     race.pendingCreateAt = Date.now();
     race.onChainHorses = horseNumbers;
@@ -197,21 +212,24 @@ async function ensureOnChainRace(race) {
 // API
 // ---------------------------------------------------------------
 
-// Today's card, with token-race info attached to each race.
+// Today's card; each race lists the extra token pools it offers.
 app.get("/api/races/today", (req, res) => {
+  const meta = poolConfig().meta || {};
   res.json(todaysCard.map(m => ({
     ...m,
     races: m.races.map(r => {
-      const t = tokenRaceFor(r.raceId);
-      return t ? { ...r, token: { symbol: t.symbol, resource: t.resource, iconUrl: t.iconUrl } } : r;
+      const extra = extraPoolsFor(r.raceId);
+      return extra.length
+        ? { ...r, extraPools: extra.map(res => ({ resource: res, symbol: meta[res]?.symbol || "TOKEN" })) }
+        : r;
     })
   })));
 });
 app.get("/api/races/history", (req, res) => res.json(raceHistory));
 
 // Adds token display info + smart money to a pool response.
-async function enrich(resp, raceId) {
-  const resource = resp.paymentResource || tokenRaceFor(raceId)?.resource || null;
+async function enrich(resp) {
+  const resource = resp.paymentResource || null;
   const meta = await metaFor(resource);
   resp.paymentResource = meta.resource;
   resp.token = { symbol: meta.symbol, name: meta.name, divisibility: meta.divisibility, iconUrl: meta.iconUrl, isXrd: isXrd(meta.resource) };
@@ -239,22 +257,32 @@ function poolResponse(race, onchain) {
 // A race nobody has bet on yet is not on-chain (saves fees). The UI
 // still lets people bet: the first bet opens it via POST /open.
 const NOT_TRACKED = (race) => ({
+  paymentResource: race?.paymentResource || null,
   onChainRaceId: null, status: "NotTracked", totalPool: "0", finalizedPool: "0",
   refundPool: "0", refundAll: false, horseStakes: {}, nonRunners: [], result: null,
   closeTime: race ? ukLocalTimeToUnixSeconds(race.date, race.time) - 60 : null,
   serverTimeNow: nowSec(), reason: race?.createBlockedReason || null
 });
 
+// Picks the pool for ?token=<resource> (XRD when absent).
+function pickPool(found, token) {
+  if (!found) return { error: [404, "Race not found"] };
+  if (!poolAllowed(found.race.raceId, token)) return { error: [400, "This token has no pool on this race"] };
+  return { pool: poolOf(found.race, token) };
+}
+
+async function poolView(pool) {
+  if (!pool.onChainRaceId) return enrich(NOT_TRACKED(pool));
+  const onchain = await readRace(pool.onChainRaceId);
+  return enrich(onchain ? poolResponse(pool, onchain) : NOT_TRACKED(pool));
+}
+
 // Read-only: never creates anything on-chain.
 app.get("/api/races/:raceId/pool", async (req, res) => {
   try {
-    const found = findRace(req.params.raceId, { includeHistory: true });
-    if (!found) return res.status(404).json({ error: "Race not found" });
-    const race = found.race;
-    if (!race.onChainRaceId) return res.json(await enrich(NOT_TRACKED(race), race.raceId));
-    const onchain = await readRace(race.onChainRaceId);
-    if (!onchain) return res.json(await enrich(NOT_TRACKED(race), race.raceId));
-    res.json(await enrich(poolResponse(race, onchain), race.raceId));
+    const { pool, error } = pickPool(findRace(req.params.raceId, { includeHistory: true }), req.query.token);
+    if (error) return res.status(error[0]).json({ error: error[1] });
+    res.json(await poolView(pool));
   } catch (err) {
     console.error("[api] pool error:", err.message);
     res.status(500).json({ error: "Could not load pool right now" });
@@ -263,11 +291,30 @@ app.get("/api/races/:raceId/pool", async (req, res) => {
 
 // Called by the UI right before a user's first bet on a race: opens
 // the race on-chain (costs the server a small fee, once per race).
+// All pools of a race (XRD + extra tokens), for the pool picker cards.
+app.get("/api/races/:raceId/pools", async (req, res) => {
+  try {
+    const found = findRace(req.params.raceId, { includeHistory: true });
+    if (!found) return res.status(404).json({ error: "Race not found" });
+    const resources = [null, ...extraPoolsFor(found.race.raceId)];
+    const pools = await Promise.all(resources.map(r => poolView(poolOf(found.race, r))));
+    res.json(pools.map(p => ({
+      paymentResource: p.paymentResource, token: p.token, totalPool: p.totalPool,
+      status: p.status, onChainRaceId: p.onChainRaceId
+    })));
+  } catch (err) {
+    console.error("[api] pools error:", err.message);
+    res.status(500).json({ error: "Could not load pools right now" });
+  }
+});
+
 app.post("/api/races/:raceId/open", expensiveLimiter, async (req, res) => {
   try {
     const found = findRace(req.params.raceId);
     if (!found) return res.status(404).json({ error: "Race not found in today's card" });
-    const race = found.race;
+    const token = req.query.token || req.body?.token || null;
+    if (!poolAllowed(found.race.raceId, token)) return res.status(400).json({ error: "This token has no pool on this race" });
+    const race = poolOf(found.race, token);
     await ensureOnChainRace(race);
     if (!race.onChainRaceId) {
       const reason = race.pendingCreateIntent
@@ -276,7 +323,7 @@ app.post("/api/races/:raceId/open", expensiveLimiter, async (req, res) => {
       return res.status(409).json({ error: reason });
     }
     const onchain = await readRace(race.onChainRaceId);
-    res.json(await enrich(onchain ? poolResponse(race, onchain) : { onChainRaceId: race.onChainRaceId, status: "Open" }, race.raceId));
+    res.json(await enrich(onchain ? poolResponse(race, onchain) : { onChainRaceId: race.onChainRaceId, status: "Open", paymentResource: race.paymentResource }));
   } catch (err) {
     console.error("[api] open error:", err.message);
     res.status(500).json({ error: "Could not open this race right now, please try again." });
@@ -342,7 +389,7 @@ app.get("/api/stats/total-volume", async (req, res) => {
   try {
     if (volumeCache.data && Date.now() - volumeCache.at < 60000) return res.json(volumeCache.data);
     const ids = [];
-    for (const m of allMeetings()) for (const r of m.races) if (r.onChainRaceId) ids.push(r.onChainRaceId);
+    for (const m of allMeetings()) for (const r of m.races) for (const p of poolsOf(r)) if (p.onChainRaceId) ids.push(p.onChainRaceId);
     const races = await readRaces(ids);
     let total = 0, raceCount = 0;
     for (const r of Object.values(races)) {
@@ -515,9 +562,11 @@ cron.schedule("0 6 * * *", () => refreshTodaysCard(), { timezone: "Europe/London
 function unsettledRaces() {
   const out = [];
   for (const meeting of allMeetings()) {
-    for (const race of meeting.races) {
-      if (race.onChainRaceId && !race.finalized && !race.cancelled && !race.noBets) {
-        out.push({ meeting, race });
+    for (const r of meeting.races) {
+      for (const race of poolsOf(r)) {
+        if (race.onChainRaceId && !race.finalized && !race.cancelled && !race.noBets) {
+          out.push({ meeting, race });
+        }
       }
     }
   }
@@ -534,13 +583,18 @@ function syncFromChain(race, onchain) {
   }
 }
 
+// Group announcements once per real race (not once per token pool).
+const announcedResult = new Set();
+const announcedSettled = new Set();
+
 async function cancelRace(meeting, race, reason) {
   try {
     await submitCancelRace(race.onChainRaceId);
     race.cancelled = true;
     race.cancelReason = reason;
     console.warn(`[cancel] race ${race.onChainRaceId} (${meeting.course} ${race.time}) cancelled: ${reason} — bettors can claim refunds`);
-    notifyCancelled(meeting.course, race, reason.split(":")[0]);
+    const sym = race.isTokenPool ? (await metaFor(race.paymentResource)).symbol : null;
+    notifyCancelled(meeting.course, race, reason.split(":")[0] + (sym ? ` · ${sym} pool` : ""));
     dmRaceEvent("cancelled", meeting.course, race);
   } catch (err) {
     console.error(`[cancel] FAILED for race ${race.onChainRaceId}:`, err.message);
@@ -603,7 +657,10 @@ cron.schedule("*/30 * * * * *", async () => {
         race.resultSubmittedAt = Date.now();
         race.submittedResult = { ...result, nonRunners };
         await persist();
-        notifyResult(meeting.course, race, { ...result, nonRunners }, onchain?.totalPool);
+        if (!announcedResult.has(race.raceId)) {
+          announcedResult.add(race.raceId);
+          notifyResult(meeting.course, race, { ...result, nonRunners }, race.isTokenPool ? null : onchain?.totalPool);
+        }
         dmRaceEvent("result", meeting.course, race, { result: { ...result, nonRunners } });
       } catch (err) {
         if (err.message && err.message.includes("CommittedFailure")) {
@@ -640,7 +697,10 @@ cron.schedule("*/2 * * * *", async () => {
         await submitFinalize(race.onChainRaceId);
         race.finalized = true;
         console.log(`[finalize] race ${race.onChainRaceId} (${meeting.course} ${race.time}) finalized`);
-        notifyFinalized(meeting.course, race);
+        if (!announcedSettled.has(race.raceId)) {
+          announcedSettled.add(race.raceId);
+          notifyFinalized(meeting.course, race);
+        }
         dmRaceEvent("settled", meeting.course, race);
       } catch (err) {
         console.error(`[finalize] failed for race ${race.onChainRaceId}:`, err.message);
@@ -687,38 +747,48 @@ initBot({
   ticketsInRace,
   openTicketsOf,
   metaFor,
-  tokenRaceFor,
+  poolsOf,
+  extraPoolSymbols: (raceId) => extraPoolsFor(raceId).map(r => poolConfig().meta?.[r]?.symbol || "TOKEN"),
   raceLabel: (onChainId) => {
-    for (const m of allMeetings()) for (const r of m.races) {
-      if (r.onChainRaceId != null && String(r.onChainRaceId) === String(onChainId)) return `${r.time} ${m.course}`;
+    for (const m of allMeetings()) for (const r of m.races) for (const p of poolsOf(r)) {
+      if (p.onChainRaceId != null && String(p.onChainRaceId) === String(onChainId)) return `${r.time} ${m.course}`;
     }
     return `Race #${onChainId}`;
   }
 });
 
-// Token races: reload the operator's config every minute and announce
-// newly added ones.
-let knownTokenRaces = null;
-async function syncTokenRaces() {
+// Token pools: reload the operator's config every minute and announce
+// newly added pools.
+let knownPools = null;
+async function syncPools() {
   try {
-    const cfg = await refreshTokenRaces();
-    const ids = Object.keys(cfg);
-    if (knownTokenRaces) {
-      for (const id of ids.filter(i => !knownTokenRaces.has(i))) {
-        const f = findRace(id);
-        if (!f) continue;
-        announce(
-          `🪙 <b>TOKEN RACE ANNOUNCED</b>\n🏇 <b>${f.race.time} ${f.meeting.course}</b>\nThis race takes bets in <b>${cfg[id].symbol}</b> only.`,
-          keyboard([[[`🪙 Bet with ${cfg[id].symbol}`, raceLink(id)]]])
-        );
+    const cfg = await refreshPools();
+    const keys = new Set([
+      ...(cfg.all || []).map(r => `all|${r}`),
+      ...Object.entries(cfg.byRace || {}).flatMap(([id, list]) => list.map(r => `${id}|${r}`))
+    ]);
+    if (knownPools) {
+      for (const key of keys) {
+        if (knownPools.has(key)) continue;
+        const [scope, resource] = key.split("|");
+        const sym = cfg.meta?.[resource]?.symbol || "TOKEN";
+        if (scope === "all") {
+          announce(`🪙 <b>NEW ${sym} POOLS</b>\nEvery race now has a <b>${sym}</b> pool next to the XRD pool. Pick the pool card and bet with ${sym}!`,
+            keyboard([[[`🪙 Bet with ${sym}`, siteLink()]]]));
+        } else {
+          const f = findRace(scope);
+          if (!f) continue;
+          announce(`🪙 <b>NEW ${sym} POOL</b>\n🏇 <b>${f.race.time} ${f.meeting.course}</b> now has a <b>${sym}</b> pool next to the XRD pool.`,
+            keyboard([[[`🪙 Bet with ${sym}`, raceLink(scope)]]]));
+        }
       }
     }
-    knownTokenRaces = new Set(ids);
+    knownPools = keys;
   } catch (err) {
-    console.warn("[tokens] sync failed:", err.message);
+    console.warn("[pools] sync failed:", err.message);
   }
 }
-cron.schedule("* * * * *", () => syncTokenRaces());
+cron.schedule("* * * * *", () => syncPools());
 cron.schedule("50 21 * * 0", () => weeklyPost().catch(() => {}), { timezone: "Europe/London" });
 cron.schedule("*/30 * * * * *", () => watchTick());
 cron.schedule("45 21 * * *", () => dailyRecap(), { timezone: "Europe/London" });
@@ -732,7 +802,7 @@ cron.schedule("30 13 * * *", () => leaderboardPost().catch(() => {}), { timezone
 (async () => {
   updateLeaderboard();
   registerWebhook();
-  syncTokenRaces();
+  syncPools();
   try {
     await getRacesKvStore();
   } catch (err) {

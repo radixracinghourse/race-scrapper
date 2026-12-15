@@ -1,55 +1,94 @@
-// tokens.js — "token races": the operator picks a race and a token;
-// that race (and only that race) accepts bets in that token. The
-// contract already enforces one token per race, so tokens can never
-// mix inside a pool. Config lives in Upstash so the admin CLI (Termux)
-// and the server (Railway) share it.
+// tokens.js — approved betting tokens.
+//
+// The operator approves a token ONCE; after that anyone can bet on any
+// race with it. Each (race, token) pair is its own on-chain pool, so
+// tokens never mix: the contract itself rejects any other token for a
+// pool. Approved tokens live in Upstash so the admin CLI (Termux) and
+// the server (Railway) share them.
 import { NETWORK_NAME, COMPONENT, TOTE_RESOURCE } from "./config.js";
 import { loadJson, saveJson } from "./persistence.js";
-import { getTokenMeta } from "./oracle.js";
+import { getTokenMeta, gateway } from "./oracle.js";
 
-export const TOKEN_RACES_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:token-races`;
+export const POOLS_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:token-pools`;
 
-let config = {}; // raceId -> { resource, symbol, name, iconUrl, divisibility }
-let loadedAt = 0;
+// { meta: { resource: {symbol,...} }, all: [resource], byRace: { raceId: [resource] } }
+let cfg = { meta: {}, all: [], byRace: {} };
 
-export async function refreshTokenRaces() {
-  const c = await loadJson(TOKEN_RACES_KEY);
-  if (c && typeof c === "object") config = c;
-  loadedAt = Date.now();
-  return config;
+export async function refreshPools() {
+  const c = await loadJson(POOLS_KEY);
+  if (c && typeof c === "object") cfg = { meta: c.meta || {}, all: c.all || [], byRace: c.byRace || {} };
+  return cfg;
 }
+export const poolConfig = () => cfg;
 
-export function tokenRaceFor(raceId) {
-  return config[String(raceId)] || null;
-}
+export const isXrd = (resource) => !resource || resource === TOTE_RESOURCE;
 
-export function allTokenRaces() {
-  return config;
+// Extra token pools offered on a race (besides XRD).
+export function extraPoolsFor(raceId) {
+  return [...new Set([...(cfg.all || []), ...((cfg.byRace || {})[String(raceId)] || [])])];
 }
+export const poolAllowed = (raceId, resource) => isXrd(resource) || extraPoolsFor(raceId).includes(resource);
 
 const XRD_META = { resource: TOTE_RESOURCE, symbol: "XRD", name: "Radix", divisibility: 18, iconUrl: null };
 
-// Display info for any payment resource (XRD or a token race token).
+// Display info for any payment resource.
 export async function metaFor(resource) {
-  if (!resource || resource === TOTE_RESOURCE) return XRD_META;
+  if (isXrd(resource)) return XRD_META;
+  if (cfg.meta[resource]) return { resource, ...cfg.meta[resource] };
   try { return await getTokenMeta(resource); }
   catch { return { resource, symbol: "TOKEN", name: "Token", divisibility: 18, iconUrl: null }; }
 }
 
-export const isXrd = (resource) => !resource || resource === TOTE_RESOURCE;
+// Safety check before approving: the token must be a plain fungible
+// that nobody can recall, freeze or block withdrawals/deposits of —
+// otherwise its issuer could empty a pool and winners couldn't claim.
+export async function checkTokenSafety(resource) {
+  const res = await gateway.state.innerClient.stateEntityDetails({
+    stateEntityDetailsRequest: { addresses: [resource] }
+  });
+  const item = res.items?.[0];
+  if (!item) return { ok: false, problems: ["resource not found on this network"] };
+  if (item.details?.type !== "FungibleResource") return { ok: false, problems: ["not a fungible token"] };
+  const entries = item.details?.role_assignments?.entries;
+  if (!entries) return { ok: false, unknown: true, problems: ["could not read the token's role assignments"] };
 
-// Used by the admin CLI.
-export async function setTokenRace(raceId, resource) {
-  const meta = await getTokenMeta(resource);
-  if (!meta.fungible) throw new Error(`${resource} is not a fungible token`);
-  await refreshTokenRaces();
-  config[String(raceId)] = { resource, symbol: meta.symbol, name: meta.name, iconUrl: meta.iconUrl, divisibility: meta.divisibility };
-  await saveJson(TOKEN_RACES_KEY, config);
-  return config[String(raceId)];
+  const ruleOf = (name) => {
+    const e = entries.find(x => x.role_key?.name === name && (x.role_key?.module || "Main") === "Main");
+    if (!e) return null;
+    return e.assignment?.explicit_rule?.type || (e.assignment?.resolution === "Owner" ? "Owner" : "Unknown");
+  };
+  const problems = [];
+  for (const role of ["recaller", "freezer"]) {
+    const r = ruleOf(role);
+    if (r && r !== "DenyAll") problems.push(`${role} is enabled (${r}) — the issuer could take tokens back out of a pool`);
+  }
+  for (const role of ["withdrawer", "depositor"]) {
+    const r = ruleOf(role);
+    if (r && r !== "AllowAll") problems.push(`${role} is restricted (${r}) — payouts could be blocked`);
+  }
+  return { ok: problems.length === 0, problems };
 }
 
-export async function clearTokenRace(raceId) {
-  await refreshTokenRaces();
-  delete config[String(raceId)];
-  await saveJson(TOKEN_RACES_KEY, config);
+// raceId = a Racing Post race id, or "all" for every race.
+export async function addPool(raceId, resource) {
+  const meta = await getTokenMeta(resource);
+  await refreshPools();
+  cfg.meta[resource] = { symbol: meta.symbol, name: meta.name, iconUrl: meta.iconUrl, divisibility: meta.divisibility };
+  if (raceId === "all") { if (!cfg.all.includes(resource)) cfg.all.push(resource); }
+  else {
+    const list = (cfg.byRace[String(raceId)] ||= []);
+    if (!list.includes(resource)) list.push(resource);
+  }
+  await saveJson(POOLS_KEY, cfg);
+  return cfg.meta[resource];
+}
+
+export async function removePool(raceId, resource) {
+  await refreshPools();
+  if (raceId === "all") cfg.all = cfg.all.filter(r => r !== resource);
+  else if (cfg.byRace[String(raceId)]) {
+    cfg.byRace[String(raceId)] = cfg.byRace[String(raceId)].filter(r => r !== resource);
+    if (!cfg.byRace[String(raceId)].length) delete cfg.byRace[String(raceId)];
+  }
+  await saveJson(POOLS_KEY, cfg);
 }
