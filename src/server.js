@@ -23,7 +23,7 @@ import {
   weeklyPost, dmRaceEvent, createLinkCode, getBotUsername
 } from "./telegram-bot.js";
 import { announce, keyboard, raceLink, siteLink } from "./notify.js";
-import { refreshPools, poolConfig, extraPoolsFor, poolAllowed, metaFor, isXrd } from "./tokens.js";
+import { refreshPools, poolConfig, extraPoolsFor, poolAllowed, metaFor, isXrd, isOfficial, sortPools } from "./tokens.js";
 import { TELEGRAM, WEEKLY_PRIZE_TEXT } from "./config.js";
 
 process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
@@ -106,7 +106,7 @@ async function poolSummary(mainRace) {
   for (let i = 0; i < pools.length; i++) {
     const meta = await metaFor(resources[i]);
     const oc = pools[i].onChainRaceId != null ? chain[String(pools[i].onChainRaceId)] : null;
-    out.push({ symbol: meta.symbol, resource: meta.resource, total: oc ? parseFloat(oc.totalPool) || 0 : 0, stakes: oc?.horseStakes || {} });
+    out.push({ symbol: meta.symbol, resource: meta.resource, official: isOfficial(meta.resource), total: oc ? parseFloat(oc.totalPool) || 0 : 0, stakes: oc?.horseStakes || {} });
   }
   return out;
 }
@@ -313,7 +313,7 @@ app.get("/api/races/:raceId/pool", async (req, res) => {
 app.get("/api/pools", async (req, res) => {
   const cfg = poolConfig();
   res.json({
-    global: (cfg.all || []).map(r => ({ resource: r, symbol: cfg.meta?.[r]?.symbol || "TOKEN", divisibility: cfg.meta?.[r]?.divisibility ?? 18 }))
+    global: sortPools(cfg.all || []).map(r => ({ resource: r, symbol: cfg.meta?.[r]?.symbol || "TOKEN", divisibility: cfg.meta?.[r]?.divisibility ?? 18, official: isOfficial(r) }))
   });
 });
 
@@ -326,7 +326,7 @@ app.get("/api/races/:raceId/pools", async (req, res) => {
     const pools = await Promise.all(resources.map(r => poolView(poolOf(found.race, r))));
     res.json(pools.map(p => ({
       paymentResource: p.paymentResource, token: p.token, totalPool: p.totalPool,
-      status: p.status, onChainRaceId: p.onChainRaceId
+      status: p.status, onChainRaceId: p.onChainRaceId, official: isOfficial(p.paymentResource)
     })));
   } catch (err) {
     console.error("[api] pools error:", err.message);
@@ -788,9 +788,16 @@ initBot({
 // Token pools: reload the operator's config every minute and announce
 // newly added pools.
 let knownPools = null;
+let knownOfficial;
 async function syncPools() {
   try {
     const cfg = await refreshPools();
+    if (knownOfficial !== undefined && cfg.official && cfg.official !== knownOfficial) {
+      const sym = cfg.meta?.[cfg.official]?.symbol || "TOKEN";
+      announce(`⭐ <b>${sym} is the official Radix Arena token</b>\nThe <b>${sym}</b> pool now sits right next to XRD on every race. Back your horse with ${sym}!`,
+        keyboard([[[`⭐ Bet with ${sym}`, siteLink()]]]));
+    }
+    knownOfficial = cfg.official || null;
     const keys = new Set([
       ...(cfg.all || []).map(r => `all|${r}`),
       ...Object.entries(cfg.byRace || {}).flatMap(([id, list]) => list.map(r => `${id}|${r}`))

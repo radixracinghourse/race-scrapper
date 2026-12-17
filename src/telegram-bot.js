@@ -239,10 +239,11 @@ export async function watchTick() {
 }
 
 // 💰 called by the leaderboard scanner for each new payout
-export function onPayout(account, amount) {
-  if (amount < TELEGRAM.bigWinAlert) return;
+// `profit` = payout minus stake (refunds are never passed here).
+export function onPayout(account, payout, profit) {
+  if (!(profit >= TELEGRAM.bigWinAlert)) return;
   announce(
-    `💰 <b>BIG WIN!</b>\n${acctLink(account)} just collected <b>${fmt(amount)} XRD</b> 🏆\nWho's next?`,
+    `💰 <b>BIG WIN!</b>\n${acctLink(account)} just won <b>+${fmt(profit)} XRD</b> profit 🏆\n(collected ${fmt(payout)} XRD)\nWho's next?`,
     keyboard([[["🏇 Try your luck", siteLink()], ["🏆 Leaderboard", siteLink("#leaders")]]])
   );
 }

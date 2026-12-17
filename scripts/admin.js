@@ -7,10 +7,11 @@
 //   npm run admin -- pool list                               show extra token pools
 //   npm run admin -- pool add <raceId|all> <resource_...>    add a token pool card (one race, or every race)
 //   npm run admin -- pool remove <raceId|all> <resource_...>
+//   npm run admin -- pool official <resource_...|none>         mark the project's own token
 import { NETWORK_NAME, COMPONENT, ORACLE_ACCOUNT } from "../src/config.js";
 import { readRace, submitCancelRace, submitFinalize, getOracleXrdBalance, getRacesKvStore } from "../src/oracle.js";
 import { loadState } from "../src/persistence.js";
-import { addPool, removePool, refreshPools, extraPoolsFor, checkTokenSafety } from "../src/tokens.js";
+import { addPool, removePool, refreshPools, extraPoolsFor, checkTokenSafety, setOfficial } from "../src/tokens.js";
 
 const [cmd, arg, arg2, arg3] = process.argv.slice(2);
 console.log(`network=${NETWORK_NAME}\ncomponent=${COMPONENT}\nserver=${ORACLE_ACCOUNT}\n`);
@@ -62,6 +63,11 @@ switch (cmd) {
       }
       const meta = await addPool(arg2, arg3);
       console.log(`✅ ${meta.symbol} pool added to ${arg2 === "all" ? "EVERY race" : `race ${arg2}`}. The bot announces it within a minute.`);
+    } else if (arg === "official") {
+      if (!arg2) { console.log("usage: pool official <resource_...|none>"); break; }
+      if (arg2 === "none") { await setOfficial(null); console.log("✅ no official token any more"); break; }
+      const meta = await setOfficial(arg2);
+      console.log(`✅ ${meta?.symbol || "token"} is now the OFFICIAL token (shown first, marked Official). Live within a minute.`);
     } else if (arg === "remove") {
       if (!arg2 || !arg3) { console.log("usage: pool remove <raceId|all> <resource_...>"); break; }
       await removePool(arg2, arg3);
@@ -72,5 +78,5 @@ switch (cmd) {
     break;
   }
   default:
-    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove");
+    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove|official");
 }

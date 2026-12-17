@@ -12,7 +12,7 @@ import { saveJson, loadJson } from "./persistence.js";
 const KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:leaderboard:v2`;
 let lb = { cursor: 0, accounts: {}, daily: {}, tickets: {}, updatedAt: null };
 const MAX_TICKETS_PER_ACCOUNT = 300;
-let onBigPayout = null; // callback(account, amount)
+let onBigPayout = null; // callback(account, payout, profit)
 export function setBigPayoutHandler(fn) { onBigPayout = fn; }
 
 function ukDate(iso) {
@@ -65,7 +65,19 @@ function processTx(tx, live) {
     if (contractDelta > 0 && d < 0) { a.wagered += -d; a.bets += 1; da.wagered += -d; da.bets += 1; }
     else if (contractDelta < 0 && d > 0) {
       a.returned += d; a.claims += 1; da.returned += d;
-      if (live && onBigPayout) onBigPayout(addr, d);
+      if (live && onBigPayout) {
+        // Profit = payout minus the stakes of the XRD tickets handed in by
+        // this transaction. Refunds give profit 0, so they never count as
+        // a win. If a stake is unknown we stay quiet rather than guess.
+        const claimed = ((lb.tickets || {})[addr] || []).filter(t => t.claimTx === tx.intent_hash);
+        const xrdTickets = claimed.filter(t => !t.paymentResource || t.paymentResource === TOTE_RESOURCE);
+        const known = xrdTickets.length > 0 && xrdTickets.every(t => t.stake !== undefined && t.stake !== null);
+        if (known) {
+          const staked = xrdTickets.reduce((s, t) => s + parseFloat(t.stake), 0);
+          const profit = d - staked;
+          if (profit > 1e-6) onBigPayout(addr, d, profit);
+        }
+      }
     }
   }
 }
@@ -96,8 +108,9 @@ export async function updateLeaderboard() {
       const res = await gateway.stream.innerClient.streamTransactions({ streamTransactionsRequest: req });
       const items = res.items || [];
       for (const tx of items) {
-        processTx(tx, live);
+        // tickets first, so a claim knows which tickets it paid out
         if (receipt) processTickets(tx, receipt, newIds);
+        processTx(tx, live);
         if (tx.state_version > lb.cursor) lb.cursor = tx.state_version;
       }
       if (items.length < 100) break;

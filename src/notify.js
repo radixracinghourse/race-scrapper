@@ -61,7 +61,7 @@ export function notifyRaceOpened(course, race) {
 export function poolsBlock(pools) {
   if (!pools?.length) return "";
   if (pools.length === 1) return `💰 Pool: <b>${fmt(pools[0].total)} ${esc(pools[0].symbol)}</b>`;
-  return `💰 Pools:\n${pools.map(p => `• <b>${fmt(p.total)} ${esc(p.symbol)}</b>`).join("\n")}`;
+  return `💰 Pools:\n${pools.map(p => `• <b>${fmt(p.total)} ${esc(p.symbol)}</b>${p.official ? " ⭐" : ""}`).join("\n")}`;
 }
 
 export function notifyResult(course, race, result, pools) {

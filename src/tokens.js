@@ -11,21 +11,30 @@ import { getTokenMeta, gateway } from "./oracle.js";
 
 export const POOLS_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:token-pools`;
 
-// { meta: { resource: {symbol,...} }, all: [resource], byRace: { raceId: [resource] } }
-let cfg = { meta: {}, all: [], byRace: {} };
+// { meta: { resource: {symbol,...} }, all: [resource], byRace: { raceId: [resource] },
+//   official: resource|null }  — the project's own token, shown first
+let cfg = { meta: {}, all: [], byRace: {}, official: null };
 
 export async function refreshPools() {
   const c = await loadJson(POOLS_KEY);
-  if (c && typeof c === "object") cfg = { meta: c.meta || {}, all: c.all || [], byRace: c.byRace || {} };
+  if (c && typeof c === "object") cfg = { meta: c.meta || {}, all: c.all || [], byRace: c.byRace || {}, official: c.official || null };
   return cfg;
 }
 export const poolConfig = () => cfg;
 
 export const isXrd = (resource) => !resource || resource === TOTE_RESOURCE;
 
+export const officialToken = () => cfg.official || null;
+export const isOfficial = (resource) => !!resource && resource === cfg.official;
+
+// Put the official token first, keep the rest in the order added.
+export function sortPools(list) {
+  return [...list].sort((a, b) => (isOfficial(b) ? 1 : 0) - (isOfficial(a) ? 1 : 0));
+}
+
 // Extra token pools offered on a race (besides XRD).
 export function extraPoolsFor(raceId) {
-  return [...new Set([...(cfg.all || []), ...((cfg.byRace || {})[String(raceId)] || [])])];
+  return sortPools([...new Set([...(cfg.all || []), ...((cfg.byRace || {})[String(raceId)] || [])])]);
 }
 export const poolAllowed = (raceId, resource) => isXrd(resource) || extraPoolsFor(raceId).includes(resource);
 
@@ -81,6 +90,14 @@ export async function addPool(raceId, resource) {
   }
   await saveJson(POOLS_KEY, cfg);
   return cfg.meta[resource];
+}
+
+// Mark one token as the project's official token (or none).
+export async function setOfficial(resource) {
+  await refreshPools();
+  cfg.official = resource || null;
+  await saveJson(POOLS_KEY, cfg);
+  return cfg.official ? (cfg.meta[cfg.official] || await getTokenMeta(cfg.official)) : null;
 }
 
 export async function removePool(raceId, resource) {
