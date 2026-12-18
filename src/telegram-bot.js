@@ -12,8 +12,9 @@
 // or settlement.
 import crypto from "node:crypto";
 import { TELEGRAM, IS_MAINNET, EXPLORER_URL, NETWORK_NAME, COMPONENT, WEEKLY_PRIZE_TEXT } from "./config.js";
-import { announce, send, keyboard, siteLink, raceLink } from "./notify.js";
+import { announce, send, keyboard, siteLink, raceLink, alertAdmin } from "./notify.js";
 import { loadJson, saveJson } from "./persistence.js";
+import { TASKS, getSeason, saveSeason, seasonState, computeStandings, freezeFinal, getFinal } from "./season.js";
 
 let deps = null; // { getMeetings, readRaces, closeTimeOf, getLeaderboard, getDailyStats }
 const stakeSnapshots = new Map(); // onChainRaceId -> { horse: amount }
@@ -262,6 +263,202 @@ export function dailyRecap() {
   );
 }
 
+
+// ---------------------------------------------------------------
+// 🏁 ARENA Season — task rewards (see season.js)
+// ---------------------------------------------------------------
+let seasonCache = null;       // { season, standings, at }
+let seasonBusy = false;
+const CORE_TASKS = ["link", "first", "explorer", "streak", "winner"];
+const taskLabel = (t, season) => t.name.replace("{TOKEN}", season.tokenSymbol);
+const fmtInt = (n) => Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 0 });
+
+const buyName = (url) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "here"; } };
+// soft "where to get it" line — informative, never pushy
+const buyLine = (season) => season.buyUrl
+  ? `🪙 Don't have ${esc(season.tokenSymbol)} yet? If you're interested, it's available on <a href="${esc(season.buyUrl)}">${esc(buyName(season.buyUrl))}</a>.`
+  : "";
+const buyButton = (season) => season.buyUrl ? [`🪙 ${season.tokenSymbol} on ${buyName(season.buyUrl)}`, season.buyUrl] : null;
+const tasksLink = () => botUsername ? `https://t.me/${botUsername}?start=tasks` : siteLink();
+function seasonKeyboard(season, withTasks = true) {
+  const row1 = [[`⭐ Bet with ${season.tokenSymbol}`, siteLink()]];
+  if (withTasks) row1.push(["📋 My tasks", tasksLink()]);
+  const rows = [row1];
+  const b = buyButton(season);
+  if (b) rows.push([b]);
+  return keyboard(rows);
+}
+
+function howToJoin(season) {
+  return `<b>How to join</b>
+` +
+    `1️⃣ Open a private chat with me and send <code>/link account_rdx1...</code> (your wallet address)
+` +
+    `   — or tap “Get alerts” on My Account at radixarena.lol
+` +
+    `2️⃣ Bet <b>${fmtInt(season.minToken)}+ ${esc(season.tokenSymbol)}</b> in the ${esc(season.tokenSymbol)} pool of any race
+` +
+    `3️⃣ That's it — bets from your linked wallet are picked up automatically. Check /tasks anytime`;
+}
+
+function seasonRules(season) {
+  const lines = TASKS.map(t => `${t.icon} ${esc(taskLabel(t, season))} — <b>${t.points}${t.each ? " each" : ""}</b> pts${t.cap ? ` (max ${t.cap})` : ""}`);
+  return `${lines.join("\n")}\n━━━━━━━━━━━━━━\n` +
+    `🎟 Counts: <b>${esc(season.tokenSymbol)} pool</b> bets of <b>${fmtInt(season.minToken)}+ ${esc(season.tokenSymbol)}</b>` +
+    `${season.minXrd ? ` (or ${fmtInt(season.minXrd)}+ XRD)` : ""} on races that settle normally (refunds don't count).\n` +
+    `💰 Prize: <b>${fmtInt(season.budget)} ${esc(season.tokenSymbol)}</b>, split by points.\n📅 ${season.start} → ${season.end} (UK)`;
+}
+
+async function seasonData(fresh = false) {
+  const season = await getSeason();
+  if (!season) return null;
+  const state = seasonState(season);
+  if (state === "ended") {
+    const final = await getFinal(season);
+    if (final) return { season, state, standings: final };
+  }
+  if (!fresh && seasonCache && seasonCache.season.id === season.id && Date.now() - seasonCache.at < 120000) {
+    return { season, state, standings: seasonCache.standings };
+  }
+  const standings = await computeStandings(season);
+  seasonCache = { season, standings, at: Date.now() };
+  return { season, state, standings };
+}
+
+// every 2 minutes: start / progress DMs / end of season
+export async function seasonTick() {
+  if (seasonBusy) return;
+  seasonBusy = true;
+  try {
+    const season = await getSeason();
+    if (!season) return;
+    const state = seasonState(season);
+    const tok = esc(season.tokenSymbol);
+
+    if (state === "live" && !season.announcedStart) {
+      season.announcedStart = true;
+      await saveSeason(season);
+      await announce(`🏁 <b>${esc(season.name.toUpperCase())} IS LIVE</b>\nBet with ${tok}, complete tasks, earn points.\n━━━━━━━━━━━━━━\n${seasonRules(season)}\n━━━━━━━━━━━━━━\n${howToJoin(season)}${buyLine(season) ? `\n━━━━━━━━━━━━━━\n${buyLine(season)}` : ""}`,
+        seasonKeyboard(season));
+    }
+
+    if (state === "live") {
+      const { standings } = await seasonData(true);
+      const PKEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:season-progress:${season.id}`;
+      const prevRaw = await loadJson(PKEY);
+      const firstRun = !prevRaw; // first tick of this season: record, don't DM
+      const prev = prevRaw || {};
+      const next = {};
+      let changed = false;
+      const seenKey = (acc) => `pending:${acc}`;
+      for (const r of standings.rows) {
+        // 🎟 new bet from a linked wallet → instant DM (points once it settles)
+        const seenBefore = new Set(prev[seenKey(r.account)] || []);
+        const pendingIds = (r.pending || []).map(b => b.id);
+        next[seenKey(r.account)] = [...new Set([...seenBefore, ...pendingIds])].slice(-200);
+        const newBets = (r.pending || []).filter(b => !seenBefore.has(b.id));
+        if (newBets.length && !firstRun) {
+          changed = true;
+          const lines = newBets.map(b => `🎟 №${b.horseId} · ${fmtInt(b.stake)} ${b.isToken ? tok : "XRD"}`).join("\n");
+          await dm(r.account, `⏳ <b>Bet picked up for ${esc(season.name)}</b>\n${lines}\nIt counts toward your tasks as soon as the race settles.`, null);
+        }
+        if (newBets.length && firstRun) changed = true;
+
+        const done = Object.entries(r.tasks).filter(([, t]) => t.done).map(([id, t]) => `${id}:${t.count ?? 1}`);
+        next[r.account] = done;
+        const before = new Set(prev[r.account] || []);
+        const fresh = done.filter(d => !before.has(d));
+        if (!fresh.length) continue;
+        changed = true;
+        if (firstRun) continue;
+        const names = fresh.map(d => {
+          const t = TASKS.find(x => x.id === d.split(":")[0]);
+          return t ? `${t.icon} ${esc(taskLabel(t, season))}` : d;
+        });
+        await dm(r.account, `✅ <b>Task complete!</b>\n${names.join("\n")}\n━━━━━━━━━━━━━━\n⭐ <b>${r.points} pts</b> · rank #${r.rank} · est. ${fmtInt(r.reward)} ${tok}`,
+          keyboard([[["📋 My tasks", tasksLink()]]]));
+        const coreDone = CORE_TASKS.every(id => r.tasks[id]?.done);
+        const coreBefore = CORE_TASKS.every(id => [...before].some(d => d.startsWith(id + ":")));
+        if (coreDone && !coreBefore) {
+          await announce(`🎯 ${acctLink(r.account)} completed every ${esc(season.name)} task! <b>${r.points} pts</b> 🔥\nWho's next?`,
+            seasonKeyboard(season));
+        }
+      }
+      if (changed || firstRun) await saveJson(PKEY, next);
+    }
+
+    if (state === "ended" && !season.ended) {
+      const final = await freezeFinal(season);
+      season.ended = true;
+      await saveSeason(season);
+      const top = final.rows.filter(r => r.points > 0).slice(0, 10).map((r, i) =>
+        `${["🥇", "🥈", "🥉"][i] || `${i + 1}.`} ${acctLink(r.account)} — ${r.points} pts · ${fmtInt(r.reward)} ${tok}`).join("\n") || "—";
+      await announce(`🏁 <b>${esc(season.name.toUpperCase())} IS OVER</b>\n👥 ${final.rows.filter(r => r.points > 0).length} players · ${fmtInt(final.totalPoints)} points\n━━━━━━━━━━━━━━\n${top}\n━━━━━━━━━━━━━━\nRewards (${fmtInt(season.budget)} ${tok}) will be sent to every player with points. Thanks for playing! 🏇`,
+        keyboard([[["🏆 Leaderboard", siteLink("#leaders")]]]));
+      alertAdmin(`${esc(season.name)} ended — ${final.rows.length} players. Run in Termux:\n<code>npm run admin -- season payout account_rdx1...TREASURY</code>`);
+    }
+  } catch (err) {
+    console.warn("[season] tick failed:", err.message);
+  } finally {
+    seasonBusy = false;
+  }
+}
+
+// daily standings while a season is live
+export async function seasonDailyPost() {
+  try {
+    const d = await seasonData();
+    if (!d || d.state !== "live") return;
+    const top = d.standings.rows.filter(r => r.points > 0).slice(0, 5).map((r, i) =>
+      `${["🥇", "🥈", "🥉"][i] || `${i + 1}.`} ${acctLink(r.account)} — ${r.points} pts`).join("\n") || "No points yet — be the first!";
+    await announce(`⭐ <b>${esc(d.season.name.toUpperCase())} · STANDINGS</b>\n👥 ${d.standings.rows.filter(r => r.points > 0).length} players · ends ${d.season.end}\n━━━━━━━━━━━━━━\n${top}\n━━━━━━━━━━━━━━\n💰 ${fmtInt(d.season.budget)} ${esc(d.season.tokenSymbol)} split by points · /tasks to join`,
+      seasonKeyboard(d.season));
+  } catch (err) {
+    console.warn("[season] daily post failed:", err.message);
+  }
+}
+
+async function cmdTasks(chatId, isPrivate) {
+  const d = await seasonData();
+  if (!d) return { text: "No season running right now. Stay tuned! 👀", markup: null };
+  const { season, state, standings } = d;
+  const head = `⭐ <b>${esc(season.name.toUpperCase())}</b>${state === "upcoming" ? " · starts " + season.start : state === "ended" ? " · ended" : ""}`;
+  if (!isPrivate) {
+    return {
+      text: `${head}\n━━━━━━━━━━━━━━\n${seasonRules(season)}\n━━━━━━━━━━━━━━\n${howToJoin(season)}${buyLine(season) ? `\n\n${buyLine(season)}` : ""}`,
+      markup: seasonKeyboard(season)
+    };
+  }
+  const accounts = accountsOf(chatId);
+  if (!accounts.length) {
+    return { text: `${head}\n━━━━━━━━━━━━━━\n${seasonRules(season)}\n━━━━━━━━━━━━━━\n👉 Link your wallet to join:\n<code>/link account_rdx1...</code>${buyLine(season) ? `\n\n${buyLine(season)}` : ""}`, markup: seasonKeyboard(season, false) };
+  }
+  const blocks = accounts.map(acc => {
+    const r = standings.rows.find(x => x.account === acc);
+    const lines = TASKS.map(t => {
+      const st = r?.tasks[t.id] || { done: t.id === "link" };
+      const prog = t.target ? ` (${Math.min(st.count || 0, t.target)}/${t.target})` : t.each ? ` (${st.count || 0}/${t.cap})` : "";
+      return `${st.done ? "✅" : "⬜"} ${esc(taskLabel(t, season))}${prog}`;
+    }).join("\n");
+    const pend = r?.pending?.length ? `\n⏳ ${r.pending.length} bet(s) waiting for the race to settle` : "";
+    const sum = (r && r.bets) ? `⭐ <b>${r.points} pts</b> · rank #${r.rank}/${standings.rows.filter(x => x.points > 0).length} · est. <b>${fmtInt(r.reward)} ${esc(season.tokenSymbol)}</b>${pend}`
+                  : `No settled bets yet — bet ${fmtInt(season.minToken)}+ ${esc(season.tokenSymbol)} to start earning.${pend}`;
+    return `👛 ${acctLink(acc)}\n${lines}\n${sum}`;
+  }).join("\n\n");
+  return { text: `${head}\n━━━━━━━━━━━━━━\n${blocks}\n━━━━━━━━━━━━━━\nBets from your linked wallet are picked up automatically and count once the race settles.`, markup: seasonKeyboard(season, false) };
+}
+
+async function cmdPoints() {
+  const d = await seasonData();
+  if (!d) return { text: "No season running right now. Stay tuned! 👀", markup: null };
+  const top = d.standings.rows.filter(r => r.points > 0).slice(0, 10).map((r, i) =>
+    `${["🥇", "🥈", "🥉"][i] || `${i + 1}.`} ${acctLink(r.account)} — ${r.points} pts · ~${fmtInt(r.reward)} ${esc(d.season.tokenSymbol)}`).join("\n") || "No points yet — be the first!";
+  return {
+    text: `⭐ <b>${esc(d.season.name.toUpperCase())} · POINTS</b>\n👥 ${d.standings.rows.filter(r => r.points > 0).length} players · ${d.season.start} → ${d.season.end}\n━━━━━━━━━━━━━━\n${top}\n━━━━━━━━━━━━━━\n💰 ${fmtInt(d.season.budget)} ${esc(d.season.tokenSymbol)} split by points`,
+    markup: seasonKeyboard(d.season)
+  };
+}
+
 // ---------------------------------------------------------------
 // Commands (webhook)
 // ---------------------------------------------------------------
@@ -370,6 +567,8 @@ On-chain horse racing pools on Radix.
 /top — all-time leaderboard
 /week — this week's leaderboard
 /today — today's volume
+/tasks — season tasks & your progress
+/points — season points ranking
 ━━━━━━━━━━━━━━
 <b>Personal alerts</b> (in a private chat with me):
 /link &lt;your account address&gt; — get DMs when your races start, results and payouts
@@ -427,7 +626,9 @@ export async function handleUpdate(update) {
     if (cmd === "/mybets") { out = await cmdMyBets(chatId); return reply(chatId, out.text, out.markup); }
   }
 
-  if (cmd === "/next") out = await cmdNext(3);
+  if (cmd === "/tasks" || (cmd === "/start" && parts[1] === "tasks")) out = await cmdTasks(chatId, isPrivate);
+  else if (cmd === "/points") out = await cmdPoints();
+  else if (cmd === "/next") out = await cmdNext(3);
   else if (cmd === "/races") out = await cmdNext(30);
   else if (cmd === "/top" || cmd === "/leaderboard") out = cmdTop();
   else if (cmd === "/today") out = cmdToday();
@@ -468,6 +669,8 @@ export async function registerWebhook() {
         { command: "top", description: "Leaderboard" },
         { command: "today", description: "Today's volume" },
         { command: "week", description: "This week's leaderboard" },
+        { command: "tasks", description: "Season tasks & your progress" },
+        { command: "points", description: "Season points ranking" },
         { command: "link", description: "Personal alerts for your wallet (private chat)" },
         { command: "mybets", description: "Your open tickets (private chat)" },
         { command: "help", description: "How to use the bot" }

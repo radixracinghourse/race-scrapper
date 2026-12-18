@@ -20,7 +20,7 @@ import {
 } from "./leaderboard.js";
 import {
   initBot, watchTick, onPayout, dailyRecap, handleUpdate, registerWebhook, hourlyDigest, leaderboardPost,
-  weeklyPost, dmRaceEvent, createLinkCode, getBotUsername
+  weeklyPost, dmRaceEvent, createLinkCode, getBotUsername, seasonTick, seasonDailyPost
 } from "./telegram-bot.js";
 import { announce, keyboard, raceLink, siteLink } from "./notify.js";
 import { refreshPools, poolConfig, extraPoolsFor, poolAllowed, metaFor, isXrd, isOfficial, sortPools } from "./tokens.js";
@@ -829,6 +829,8 @@ cron.schedule("*/30 * * * * *", () => watchTick());
 cron.schedule("45 21 * * *", () => dailyRecap(), { timezone: "Europe/London" });
 cron.schedule("2 * * * *", () => hourlyDigest().catch(() => {}), { timezone: "Europe/London" });
 cron.schedule("30 13 * * *", () => leaderboardPost().catch(() => {}), { timezone: "Europe/London" });
+cron.schedule("1-59/2 * * * *", () => seasonTick());
+cron.schedule("0 20 * * *", () => seasonDailyPost(), { timezone: "Europe/London" });
 
 // ---------------------------------------------------------------
 // Boot

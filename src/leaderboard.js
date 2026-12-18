@@ -9,7 +9,7 @@ import { gateway, getReceiptResource, readReceipts } from "./oracle.js";
 import { COMPONENT, ORACLE_ACCOUNT, TOTE_RESOURCE, NETWORK_NAME, LEADERBOARD_EXCLUDE } from "./config.js";
 import { saveJson, loadJson } from "./persistence.js";
 
-const KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:leaderboard:v2`;
+export const LB_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:leaderboard:v2`;
 let lb = { cursor: 0, accounts: {}, daily: {}, tickets: {}, updatedAt: null };
 const MAX_TICKETS_PER_ACCOUNT = 300;
 let onBigPayout = null; // callback(account, payout, profit)
@@ -89,7 +89,7 @@ export async function updateLeaderboard() {
     // The very first scan (empty store) replays history silently.
     let live = true;
     if (!loaded) {
-      const saved = await loadJson(KEY);
+      const saved = await loadJson(LB_KEY);
       if (saved && saved.accounts) lb = saved;
       else live = false;
       loaded = true;
@@ -126,7 +126,7 @@ export async function updateLeaderboard() {
     const days = Object.keys(lb.daily || {}).sort();
     for (const d of days.slice(0, Math.max(0, days.length - 9))) delete lb.daily[d];
     lb.updatedAt = new Date().toISOString();
-    await saveJson(KEY, lb);
+    await saveJson(LB_KEY, lb);
   } catch (err) {
     console.error("[leaderboard] update failed:", err.message);
   } finally {
