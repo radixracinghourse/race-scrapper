@@ -1,7 +1,7 @@
 // notify.js — optional Telegram announcements. Silently does nothing
 // when TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set, and never
 // throws (a Telegram outage must never break settlement).
-import { TELEGRAM, SITE_URL, IS_MAINNET } from "./config.js";
+import { TELEGRAM, SITE_URL, IS_MAINNET, TOKEN_BUY_URL } from "./config.js";
 import { runnerLabel } from "./games.js";
 
 function esc(s) {
@@ -84,16 +84,26 @@ export function notifyFinalized(course, race) {
   );
 }
 
-// One post for both new games (npm run admin -- games announce).
+const gameButtons = [
+  [["🏇 Horses", siteLink()], ["🐕 Greyhounds", siteLink("#greyhounds")]],
+  [["🪙 Crypto Derby", siteLink("#derby")], ["🏍 Motorsport", siteLink("#motogp")]]
+];
+const buyRow = () => (TOKEN_BUY_URL ? [[[`⭐ ARENA on ${new URL(TOKEN_BUY_URL).hostname.replace(/^www\./, "")}`, TOKEN_BUY_URL]]] : []);
+export const gamesKeyboard = (withToken = false) => keyboard([...gameButtons, ...(withToken ? buyRow() : [])]);
+
+// The big update post: every game + the ARENA token (npm run admin -- games announce).
 export function notifyNewGames({ everyHours }) {
   return announce(
-    `🎉 <b>TWO NEW GAMES ON RADIX ARENA</b>\n━━━━━━━━━━━━━━\n` +
-    `🐕 <b>GREYHOUNDS</b>\nReal races from the UK and Ireland, all day long. Pick a trap, the top 3 share the pool. Next races: /dogs\n\n` +
-    `🪙 <b>CRYPTO DERBY</b>\nBTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX and <b>XRD</b> race for 60 minutes. The 3 best % moves win. A new derby every ${everyHours} hours. Next derbies: /derby\n\n` +
-    `🏍 <b>MotoGP and Formula 1</b> are coming with the new season.\n━━━━━━━━━━━━━━\n` +
-    `Same rules everywhere: one shared pool, split 3:2:1 after a 5% fee. Play with XRD or a token pool.\n` +
-    `Only bet what you can afford to lose. 18+`,
-    keyboard([[["🐕 Greyhounds", siteLink("#greyhounds")], ["🪙 Crypto Derby", siteLink("#derby")]], [["🏇 Horses", siteLink()]]])
+    `🏟 <b>RADIX ARENA: BIG UPDATE</b>\nOne arena, more ways to play\n━━━━━━━━━━━━━━\n` +
+    `🏇 <b>HORSES</b>\nReal races, new card every day · /next\n\n` +
+    `🐕 <b>GREYHOUNDS</b> (new)\nReal UK and Irish races. Pick a trap · /dogs\n\n` +
+    `🪙 <b>CRYPTO DERBY</b> (new)\nBTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX and <b>XRD</b> race for 60 minutes. Best % move wins. A new derby every ${everyHours} hours · /derby\n\n` +
+    `🏍 <b>MOTOGP &amp; F1</b> (coming soon)\nBetting opens with the 2027 season\n━━━━━━━━━━━━━━\n` +
+    `Same rules everywhere: one shared pool, backers of the top 3 split it 3:2:1 after a 5% fee. No bookmaker.\n\n` +
+    `⭐ <b>PLAY WITH ARENA</b>\nEvery race and every derby has its own ARENA pool. Win there, get paid in ARENA.` +
+    (TOKEN_BUY_URL ? ` If you're interested, it's available on <a href="${TOKEN_BUY_URL}">${new URL(TOKEN_BUY_URL).hostname.replace(/^www\./, "")}</a>.` : "") +
+    `\n━━━━━━━━━━━━━━\n18+ · Only bet what you can afford to lose.`,
+    gamesKeyboard(true)
   );
 }
 

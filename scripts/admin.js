@@ -8,7 +8,7 @@
 //   npm run admin -- pool add <raceId|all> <resource_...>    add a token pool card (one race, or every race)
 //   npm run admin -- pool remove <raceId|all> <resource_...>
 //   npm run admin -- pool official <resource_...|none>         mark the project's own token
-//   npm run admin -- games announce               one group post for both new games
+//   npm run admin -- games announce               big update post: all games + ARENA
 //   npm run admin -- derby test                   check the price feeds with the last full hour
 //   npm run admin -- derby announce               post the Crypto Derby launch message
 //   npm run admin -- dogs announce                post the greyhound launch message in the group
@@ -101,7 +101,7 @@ switch (cmd) {
   case "games":
     if (arg !== "announce") { console.log("usage: games announce"); break; }
     await notifyNewGames(DERBY);
-    console.log("✅ announcement for both new games sent (check the group)");
+    console.log("✅ update post for all games sent (check the group)");
     break;
   case "derby": {
     if (arg === "announce") { await notifyDerbyLaunch(DERBY); console.log("✅ launch message sent (check the group)"); break; }

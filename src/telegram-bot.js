@@ -12,7 +12,7 @@
 // or settlement.
 import crypto from "node:crypto";
 import { TELEGRAM, IS_MAINNET, EXPLORER_URL, NETWORK_NAME, COMPONENT, WEEKLY_PRIZE_TEXT } from "./config.js";
-import { announce, send, keyboard, siteLink, raceLink, alertAdmin } from "./notify.js";
+import { announce, send, keyboard, siteLink, raceLink, alertAdmin, gamesKeyboard } from "./notify.js";
 import { loadJson, saveJson } from "./persistence.js";
 import { runnerLabel, gameIcon } from "./games.js";
 import { TASKS, getSeason, saveSeason, seasonState, computeStandings, freezeFinal, getFinal } from "./season.js";
@@ -250,7 +250,7 @@ export function onPayout(account, payout, profit) {
   if (!(profit >= TELEGRAM.bigWinAlert)) return;
   announce(
     `💰 <b>BIG WIN!</b>\n${acctLink(account)} just won <b>+${fmt(profit)} XRD</b> profit 🏆\n(collected ${fmt(payout)} XRD)\nWho's next?`,
-    keyboard([[["🏇 Try your luck", siteLink()], ["🏆 Leaderboard", siteLink("#leaders")]]])
+    keyboard([...gamesKeyboard().inline_keyboard.map(r => r.map(b => [b.text, b.url])), [["🏆 Leaderboard", siteLink("#leaders")]]])
   );
 }
 
@@ -263,7 +263,7 @@ export function dailyRecap() {
   const bettors = d.topBettors.map((r, i) => `${i + 1}. ${acctLink(r.account)} ${fmt(r.wagered)} XRD (${r.bets} bets)`).join("\n");
   return announce(
     `📊 <b>DAILY RECAP · ${d.date}</b>\n━━━━━━━━━━━━━━\n💰 Volume: <b>${fmt(d.volume)} XRD</b>\n👥 Players: <b>${d.players}</b>\n\n` +
-    `<b>🏆 Top winners</b>\n${winners}\n\n<b>🔥 Top bettors</b>\n${bettors}\n━━━━━━━━━━━━━━\nSee you tomorrow 🏇`,
+    `<b>🏆 Top winners</b>\n${winners}\n\n<b>🔥 Top bettors</b>\n${bettors}\n━━━━━━━━━━━━━━\nSee you tomorrow 👋`,
     keyboard([[["🏆 Full leaderboard", siteLink("#leaders")]]])
   );
 }
@@ -596,12 +596,15 @@ function cmdToday() {
 }
 
 const HELP = `🏇 <b>RADIX ARENA</b>${IS_MAINNET ? "" : " <i>(testnet)</i>"}
-On-chain racing pools on Radix: horses, greyhounds and Crypto Derby.
+On-chain racing pools on Radix. Back a runner, the top 3 share the pool.
 ━━━━━━━━━━━━━━
-/next — next 3 races & pools
-/races — all remaining races today
+<b>Games</b>
+/next — next 3 horse races & pools
+/races — all remaining horse races today
 /dogs — next greyhound races
 /derby — next Crypto Derbies
+
+<b>Stats and rewards</b>
 /top — all-time leaderboard
 /week — this week's leaderboard
 /today — today's volume
@@ -673,7 +676,7 @@ export async function handleUpdate(update) {
   else if (cmd === "/top" || cmd === "/leaderboard") out = cmdTop();
   else if (cmd === "/today") out = cmdToday();
   else if (cmd === "/week") out = { text: weeklyText(false), markup: keyboard([[["🏆 Leaderboard", siteLink("#leaders")]]]) };
-  else if (cmd === "/start" || cmd === "/help") out = { text: HELP, markup: keyboard([[["🏇 Open Radix Arena", siteLink()]]]) };
+  else if (cmd === "/start" || cmd === "/help") out = { text: HELP, markup: gamesKeyboard(true) };
   else return;
   await reply(chatId, out.text, out.markup);
 }
@@ -704,8 +707,8 @@ export async function registerWebhook() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ commands: [
-        { command: "next", description: "Next 3 races & pools" },
-        { command: "races", description: "All remaining races today" },
+        { command: "next", description: "Next 3 horse races & pools" },
+        { command: "races", description: "All remaining horse races today" },
         { command: "dogs", description: "Next greyhound races" },
         { command: "derby", description: "Next Crypto Derbies" },
         { command: "top", description: "Leaderboard" },

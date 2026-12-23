@@ -60,6 +60,13 @@ export const EXPLORER_URL = IS_MAINNET ? "https://dashboard.radixdlt.com" : "htt
 // "Top 3 weekly winners share 50% of this week's platform fees".
 export const WEEKLY_PRIZE_TEXT = (process.env.WEEKLY_PRIZE_TEXT || "").trim();
 
+// Where people can get the official token (soft mention in bot posts).
+// Set TOKEN_BUY_URL=none to leave it out.
+export const TOKEN_BUY_URL = (() => {
+  const v = (process.env.TOKEN_BUY_URL || "https://rlyfun.com/ARENA").trim();
+  return /^https:\/\//.test(v) ? v : null;
+})();
+
 export const SITE_URL = (process.env.SITE_URL || "https://radixarena.lol").replace(/\/$/, "");
 
 // Optional Telegram announcements.
