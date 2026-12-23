@@ -85,6 +85,14 @@ export async function saveJson(key, value) {
   }
 }
 
+// Like loadJson, but throws when the store can't be read — so "could
+// not load" is never mistaken for "there is nothing saved".
+export async function loadJsonStrict(key) {
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) return null;
+  const raw = await upstashCommand("GET", key);
+  return raw ? JSON.parse(raw) : null;
+}
+
 export async function loadJson(key) {
   if (!UPSTASH_URL || !UPSTASH_TOKEN) return null;
   try {

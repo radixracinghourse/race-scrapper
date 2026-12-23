@@ -98,6 +98,9 @@ export async function computeStandings(season) {
     }
   }
 
+  // XRD and token pools of one race share close time and runners.
+  const raceKey = (r, c) => (r.closeTime ? `${r.closeTime}:${(r.horses || []).join(",")}` : c.raceId);
+
   // 2) keep only bets on finalized races that were not refunded
   const races = candidates.length ? await readRaces(candidates.map(c => c.raceId)) : {};
   const per = {};
@@ -105,7 +108,7 @@ export async function computeStandings(season) {
   for (const c of candidates) {
     const r = races[String(c.raceId)];
     if (r && ["Open", "Closed", "ResultSubmitted"].includes(r.status)) {
-      (per[c.account] ||= blank()).pending.push({ id: c.id, stake: parseFloat(c.stake), horseId: c.horseId, isToken: c.isToken });
+      (per[c.account] ||= blank()).pending.push({ id: c.id, raceId: c.raceId, stake: parseFloat(c.stake), horseId: c.horseId, isToken: c.isToken });
       continue;
     }
     if (!r || r.status !== "Finalized" || r.refundAll) continue;
@@ -113,10 +116,10 @@ export async function computeStandings(season) {
     const p = (per[c.account] ||= blank());
     p.bets += 1;
     if (c.isToken) p.volume += parseFloat(c.stake);
-    p.races.add(r.closeTime || c.raceId); // XRD + token pools of one race share a close time
+    p.races.add(raceKey(r, c)); // XRD + token pools of one race share a close time
     p.days.add(c.day);
     const res = r.result;
-    if (res && [res.first, res.second, res.third].includes(Number(c.horseId))) p.winRaces.add(r.closeTime || c.raceId);
+    if (res && [res.first, res.second, res.third].includes(Number(c.horseId))) p.winRaces.add(raceKey(r, c));
   }
 
   // 3) top 10 by counted token volume

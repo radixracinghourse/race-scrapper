@@ -2,6 +2,7 @@
 // when TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set, and never
 // throws (a Telegram outage must never break settlement).
 import { TELEGRAM, SITE_URL, IS_MAINNET } from "./config.js";
+import { runnerLabel } from "./greyhounds.js";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -65,10 +66,11 @@ export function poolsBlock(pools) {
 }
 
 export function notifyResult(course, race, result, pools) {
+  const who = (n) => esc(runnerLabel(race, n));
   return announce(
     `🏁 <b>RESULT · ${esc(race.time)} ${esc(course)}</b>\n━━━━━━━━━━━━━━\n` +
-    `🥇 №${result.first}\n🥈 №${result.second}\n🥉 №${result.third}\n━━━━━━━━━━━━━━\n` +
-    (result.nonRunners?.length ? `↩️ Non-runners refunded: №${result.nonRunners.join(", №")}\n` : "") +
+    `🥇 ${who(result.first)}\n🥈 ${who(result.second)}\n🥉 ${who(result.third)}\n━━━━━━━━━━━━━━\n` +
+    (result.nonRunners?.length ? `↩️ Non-runners refunded: ${result.nonRunners.map(who).join(", ")}\n` : "") +
     `${poolsBlock(pools)}\n⏳ Payouts unlock in 10 minutes`,
     keyboard([[["📋 My Bets", siteLink()]]])
   );
@@ -78,6 +80,20 @@ export function notifyFinalized(course, race) {
   return announce(
     `✅ <b>${esc(race.time)} ${esc(course)} is settled</b>\nPayouts and refunds are ready — open My Bets to collect.`,
     keyboard([[["💸 Open My Bets", siteLink()]]])
+  );
+}
+
+export function notifyDogsLaunch() {
+  return announce(
+    `🐕 <b>NEW: GREYHOUND RACING</b>\n━━━━━━━━━━━━━━\n` +
+    `Real UK greyhound races, all day long.\n\n` +
+    `▸ Pick a trap, the top 3 share the pool\n` +
+    `▸ Same rules as the horses: one shared pool, split 3:2:1 after a 5% fee\n` +
+    `▸ Bets are on the trap: if a reserve runs from it, your bet stands\n` +
+    `▸ Empty trap or cancelled race = full refund\n` +
+    `▸ Official results from GBGB\n━━━━━━━━━━━━━━\n` +
+    `Next races: /dogs`,
+    keyboard([[["🐕 Pick your trap", siteLink("#greyhounds")]]])
   );
 }
 

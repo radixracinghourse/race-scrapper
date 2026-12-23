@@ -96,6 +96,13 @@ export const EAGER_CREATE = process.env.EAGER_CREATE === "true";
 // cancelled automatically (bettors can then claim a full refund).
 export const AUTO_CANCEL_AFTER_HOURS = Number(process.env.AUTO_CANCEL_AFTER_HOURS || 4);
 
+// Greyhound racing (second game). GREYHOUNDS_ENABLED=false hides it.
+// The daily cap protects the server's XRD: opening a pool costs a fee.
+export const GREYHOUNDS = {
+  enabled: process.env.GREYHOUNDS_ENABLED !== "false",
+  maxPoolsPerDay: Number(process.env.GREYHOUNDS_MAX_POOLS_PER_DAY || 80)
+};
+
 export const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
   .split(",").map(s => s.trim()).filter(Boolean);
 

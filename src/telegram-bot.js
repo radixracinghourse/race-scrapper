@@ -14,6 +14,7 @@ import crypto from "node:crypto";
 import { TELEGRAM, IS_MAINNET, EXPLORER_URL, NETWORK_NAME, COMPONENT, WEEKLY_PRIZE_TEXT } from "./config.js";
 import { announce, send, keyboard, siteLink, raceLink, alertAdmin } from "./notify.js";
 import { loadJson, saveJson } from "./persistence.js";
+import { runnerLabel } from "./greyhounds.js";
 import { TASKS, getSeason, saveSeason, seasonState, computeStandings, freezeFinal, getFinal } from "./season.js";
 
 let deps = null; // { getMeetings, readRaces, closeTimeOf, getLeaderboard, getDailyStats }
@@ -30,10 +31,10 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 export function initBot(d) { deps = d; loadLinks(); }
 
 // "💰 Pools" lines: one per pool, with the favourite where there are bets.
-function poolLines(pools) {
+function poolLines(pools, race) {
   const line = (p) => {
     const fav = favourite(p.stakes, p.total);
-    return `<b>${fmt(p.total)} ${esc(p.symbol)}</b>${fav ? ` · fav №${fav.horse} (${fav.pct}%)` : ""}`;
+    return `<b>${fmt(p.total)} ${esc(p.symbol)}</b>${fav ? ` · fav ${runnerLabel(race, fav.horse)} (${fav.pct}%)` : ""}`;
   };
   if (pools.length === 1) return `💰 Pool: ${line(pools[0])}`;
   return `💰 Pools:\n${pools.map(p => `• ${line(p)}`).join("\n")}`;
@@ -108,14 +109,15 @@ export async function dmRaceEvent(kind, course, race, extra = {}) {
     const horses = [...new Set(tickets.map(t => t.horseId))];
     const title = `<b>${esc(race.time)} ${esc(course)}</b>`;
     if (kind === "off") {
-      await dm(account, `🏁 ${title} is off!\nYou're on №${horses.join(", №")}. Good luck! 🍀`, null);
+      await dm(account, `🏁 ${title} is off!\nYou're on ${horses.map(h => runnerLabel(race, h)).join(", ")}. Good luck! 🍀`, null);
     } else if (kind === "result") {
       const r = extra.result;
       const pos = (h) => (h === r.first ? 1 : h === r.second ? 2 : h === r.third ? 3 : 0);
       const lines = horses.map(h => {
-        if ((r.nonRunners || []).includes(h)) return `№${h} — non-runner, refunded`;
+        const who = runnerLabel(race, h);
+        if ((r.nonRunners || []).includes(h)) return `${who} — non-runner, refunded`;
         const p = pos(h);
-        return p ? `№${h} — ${PLACE[p]} ✅` : `№${h} — unplaced`;
+        return p ? `${who} — ${PLACE[p]} ✅` : `${who} — unplaced`;
       });
       await dm(account, `📣 Result for ${title}\n${lines.join("\n")}\n⏳ Payouts unlock in 10 minutes.`, null);
     } else if (kind === "settled") {
@@ -132,7 +134,7 @@ export async function dmRaceEvent(kind, course, race, extra = {}) {
       const lines = [];
       if (won) lines.push(`🏆 ${won} winning ticket${won > 1 ? "s" : ""} — claim your ${sym}!`);
       if (refunded) lines.push(pool?.refundAll
-        ? `↩️ Nobody backed a placed horse, so every bet is refunded in full — collect your ${sym}.`
+        ? `↩️ Nobody backed a top-3 finisher, so every bet is refunded in full — collect your ${sym}.`
         : `↩️ ${refunded} ticket${refunded > 1 ? "s" : ""} refunded in full.`);
       if (lost) lines.push(`❌ ${lost} ticket${lost > 1 ? "s" : ""} didn't place this time.`);
       await dm(account, `💸 ${title} is settled\n${lines.join("\n")}`,
@@ -166,7 +168,8 @@ export async function watchTick() {
   try {
     const now = nowSec();
     // One entry per pool (XRD pool = the race itself, plus token pools).
-    const all = todaysRaces()
+    const dogs = (deps.getDogs?.() || []).flatMap(m => m.races.map(r => ({ meeting: m, race: r })));
+    const all = [...todaysRaces(), ...dogs]
       .flatMap(x => (deps.poolsOf ? deps.poolsOf(x.race) : [x.race]).map(p => ({ meeting: x.meeting, race: p, isMain: p === x.race })))
       .map(x => ({ ...x, close: deps.closeTimeOf(x.race) }))
       .filter(x => x.close > now - 120);
@@ -195,13 +198,13 @@ export async function watchTick() {
           const lines = [];
           for (const [h, v] of Object.entries(cur)) {
             const delta = parseFloat(v) - parseFloat(prev[h] || 0);
-            if (delta > 0 && delta >= TELEGRAM.minBetAlert) lines.push(`+${fmt(delta)} ${sym} on №${h}`);
+            if (delta > 0 && delta >= TELEGRAM.minBetAlert) lines.push(`+${fmt(delta)} ${sym} on ${runnerLabel(race, h)}`);
           }
           if (lines.length) {
             const fav = favourite(cur, total);
             await announce(
               `🎯 <b>NEW BETS · ${esc(race.time)} ${esc(meeting.course)}</b>\n${lines.join("\n")}\n━━━━━━━━━━━━━━\n` +
-              `💰 Pool: <b>${fmt(total)} ${sym}</b>${fav ? `\n⭐ Favourite: №${fav.horse} (${fav.pct}% of pool)` : ""}`,
+              `💰 Pool: <b>${fmt(total)} ${sym}</b>${fav ? `\n⭐ Favourite: ${runnerLabel(race, fav.horse)} (${fav.pct}% of pool)` : ""}`,
               keyboard([[[sym === "XRD" ? "🏇 Bet on this race" : `🪙 Bet ${sym} on this race`, raceLink(race.raceId)]]])
             );
           }
@@ -216,17 +219,18 @@ export async function watchTick() {
         if (countdownSent.has(key) || secsLeft > mins * 60 || secsLeft <= (mins - 1) * 60) continue;
         const pools = await deps.poolSummary(race);
         const anyBets = pools.some(p => p.total > 0);
-        if (!TELEGRAM.countdownAll && !anyBets) continue;
+        // There are 100+ greyhound races a day: only remind people about ones with bets.
+        if ((!TELEGRAM.countdownAll || race.game === "greyhounds") && !anyBets) continue;
         countdownSent.add(key);
         const smartIds = poolsOnChainIds(race);
         const smartAll = {};
         for (const id of smartIds) for (const [h, n] of Object.entries(deps.getSmartMoney(id))) smartAll[h] = Math.max(smartAll[h] || 0, n);
         const smart = Object.entries(smartAll).sort((a, b) => b[1] - a[1])[0];
         await announce(
-          `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n🏇 <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
-          poolLines(pools) +
+          `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n${race.game === "greyhounds" ? "🐕" : "🏇"} <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
+          poolLines(pools, race) +
           (anyBets ? "" : `\nNo bets yet — be the first to set the odds! 🚀`) +
-          (smart ? `\n🧠 Smart money: №${smart[0]} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : ""),
+          (smart ? `\n🧠 Smart money: ${runnerLabel(race, smart[0])} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : ""),
           keyboard([[["⚡ Bet now", raceLink(race.raceId)]]])
         );
       }
@@ -359,7 +363,7 @@ export async function seasonTick() {
         const newBets = (r.pending || []).filter(b => !seenBefore.has(b.id));
         if (newBets.length && !firstRun) {
           changed = true;
-          const lines = newBets.map(b => `🎟 №${b.horseId} · ${fmtInt(b.stake)} ${b.isToken ? tok : "XRD"}`).join("\n");
+          const lines = newBets.map(b => `🎟 ${deps.runnerLabelFor(b.raceId, b.horseId)} · ${fmtInt(b.stake)} ${b.isToken ? tok : "XRD"}`).join("\n");
           await dm(r.account, `⏳ <b>Bet picked up for ${esc(season.name)}</b>\n${lines}\nIt counts toward your tasks as soon as the race settles.`, null);
         }
         if (newBets.length && firstRun) changed = true;
@@ -502,6 +506,20 @@ async function cmdNext(limit) {
   return { text: r.count ? `🔔 <b>COMING UP</b>\n━━━━━━━━━━━━━━\n${r.text}` : r.text, markup: r.markup };
 }
 
+async function cmdDogs() {
+  const now = nowSec();
+  const next = (deps.getDogs?.() || []).flatMap(m => m.races.map(race => ({ course: m.course, race, close: deps.closeTimeOf(race) })))
+    .filter(x => x.close > now + 180).sort((a, b) => a.close - b.close).slice(0, 5);
+  if (!next.length) return { text: "No more greyhound races today. New card tomorrow 🌅", markup: null };
+  const pools = await Promise.all(next.map(x => deps.poolSummary(x.race)));
+  const lines = next.map(({ course, race, close }, i) =>
+    `🐕 <b>${esc(race.time)} ${esc(course)}</b>\n     ⏱ closes in ${Math.round((close - now) / 60)}m · 💰 ${pools[i].map(p => `${fmt(p.total)} ${esc(p.symbol)}`).join(" · ")}`);
+  return {
+    text: `🐕 <b>NEXT GREYHOUND RACES</b>\n━━━━━━━━━━━━━━\n${lines.join("\n")}`,
+    markup: keyboard(next.map(({ course, race }) => [[`${race.time} ${course}`, raceLink(race.raceId)]]))
+  };
+}
+
 // 🔔 hourly "coming up" reminder (only while races are coming)
 export async function hourlyDigest() {
   if (!deps || !TELEGRAM.token || !TELEGRAM.chatId) return;
@@ -560,10 +578,11 @@ function cmdToday() {
 }
 
 const HELP = `🏇 <b>RADIX ARENA</b>${IS_MAINNET ? "" : " <i>(testnet)</i>"}
-On-chain horse racing pools on Radix.
+On-chain racing pools on Radix: horses and greyhounds.
 ━━━━━━━━━━━━━━
 /next — next 3 races & pools
 /races — all remaining races today
+/dogs — next greyhound races
 /top — all-time leaderboard
 /week — this week's leaderboard
 /today — today's volume
@@ -585,7 +604,7 @@ async function cmdMyBets(chatId) {
     const open = deps.openTicketsOf(acc);
     for (const t of open.slice(0, 15)) {
       const label = deps.raceLabel(t.raceId);
-      lines.push(`🎟 ${esc(label)} — №${t.horseId} · ${fmt(t.stake)} ${await symbolOf(t.paymentResource)}`);
+      lines.push(`🎟 ${esc(label)} — ${deps.runnerLabelFor(t.raceId, t.horseId)} · ${fmt(t.stake)} ${await symbolOf(t.paymentResource)}`);
     }
   }
   return {
@@ -630,6 +649,7 @@ export async function handleUpdate(update) {
   else if (cmd === "/points") out = await cmdPoints();
   else if (cmd === "/next") out = await cmdNext(3);
   else if (cmd === "/races") out = await cmdNext(30);
+  else if (cmd === "/dogs" || cmd === "/greyhounds") out = await cmdDogs();
   else if (cmd === "/top" || cmd === "/leaderboard") out = cmdTop();
   else if (cmd === "/today") out = cmdToday();
   else if (cmd === "/week") out = { text: weeklyText(false), markup: keyboard([[["🏆 Leaderboard", siteLink("#leaders")]]]) };
@@ -666,6 +686,7 @@ export async function registerWebhook() {
       body: JSON.stringify({ commands: [
         { command: "next", description: "Next 3 races & pools" },
         { command: "races", description: "All remaining races today" },
+        { command: "dogs", description: "Next greyhound races" },
         { command: "top", description: "Leaderboard" },
         { command: "today", description: "Today's volume" },
         { command: "week", description: "This week's leaderboard" },

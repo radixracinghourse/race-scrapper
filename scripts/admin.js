@@ -8,6 +8,7 @@
 //   npm run admin -- pool add <raceId|all> <resource_...>    add a token pool card (one race, or every race)
 //   npm run admin -- pool remove <raceId|all> <resource_...>
 //   npm run admin -- pool official <resource_...|none>         mark the project's own token
+//   npm run admin -- dogs announce                post the greyhound launch message in the group
 //   npm run admin -- season start --budget 50000000 --days 7 --min 100000 [--token resource_...] [--min-xrd N] [--name "Season 1"] [--start YYYY-MM-DD] [--buy https://...]
 //   npm run admin -- season show                  current standings
 //   npm run admin -- season end                   end the season now (bot freezes results)
@@ -18,6 +19,7 @@ import { readRace, submitCancelRace, submitFinalize, getOracleXrdBalance, getRac
 import { loadState } from "../src/persistence.js";
 import { addPool, removePool, refreshPools, extraPoolsFor, checkTokenSafety, setOfficial } from "../src/tokens.js";
 import { startSeason, getSeason, saveSeason, seasonState, computeStandings, getFinal, payoutManifests } from "../src/season.js";
+import { notifyDogsLaunch } from "../src/notify.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,6 +93,11 @@ switch (cmd) {
     }
     break;
   }
+  case "dogs":
+    if (arg !== "announce") { console.log("usage: dogs announce"); break; }
+    await notifyDogsLaunch();
+    console.log("✅ launch message sent (check the group)");
+    break;
   case "season": {
     if (arg === "start") {
       const cfg = await refreshPools();
@@ -161,5 +168,5 @@ switch (cmd) {
     break;
   }
   default:
-    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove|official | season start|show|end|payout");
+    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove|official | dogs announce | season start|show|end|payout");
 }
