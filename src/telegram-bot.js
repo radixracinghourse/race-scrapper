@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import { TELEGRAM, IS_MAINNET, EXPLORER_URL, NETWORK_NAME, COMPONENT, WEEKLY_PRIZE_TEXT } from "./config.js";
 import { announce, send, keyboard, siteLink, raceLink, alertAdmin } from "./notify.js";
 import { loadJson, saveJson } from "./persistence.js";
-import { runnerLabel } from "./greyhounds.js";
+import { runnerLabel, gameIcon } from "./games.js";
 import { TASKS, getSeason, saveSeason, seasonState, computeStandings, freezeFinal, getFinal } from "./season.js";
 
 let deps = null; // { getMeetings, readRaces, closeTimeOf, getLeaderboard, getDailyStats }
@@ -169,7 +169,8 @@ export async function watchTick() {
     const now = nowSec();
     // One entry per pool (XRD pool = the race itself, plus token pools).
     const dogs = (deps.getDogs?.() || []).flatMap(m => m.races.map(r => ({ meeting: m, race: r })));
-    const all = [...todaysRaces(), ...dogs]
+    const derby = (deps.getDerby?.() || []).flatMap(m => m.races.map(r => ({ meeting: m, race: r })));
+    const all = [...todaysRaces(), ...dogs, ...derby]
       .flatMap(x => (deps.poolsOf ? deps.poolsOf(x.race) : [x.race]).map(p => ({ meeting: x.meeting, race: p, isMain: p === x.race })))
       .map(x => ({ ...x, close: deps.closeTimeOf(x.race) }))
       .filter(x => x.close > now - 120);
@@ -219,15 +220,15 @@ export async function watchTick() {
         if (countdownSent.has(key) || secsLeft > mins * 60 || secsLeft <= (mins - 1) * 60) continue;
         const pools = await deps.poolSummary(race);
         const anyBets = pools.some(p => p.total > 0);
-        // There are 100+ greyhound races a day: only remind people about ones with bets.
-        if ((!TELEGRAM.countdownAll || race.game === "greyhounds") && !anyBets) continue;
+        // Greyhounds and derbies run all day: only remind people about ones with bets.
+        if ((!TELEGRAM.countdownAll || race.game) && !anyBets) continue;
         countdownSent.add(key);
         const smartIds = poolsOnChainIds(race);
         const smartAll = {};
         for (const id of smartIds) for (const [h, n] of Object.entries(deps.getSmartMoney(id))) smartAll[h] = Math.max(smartAll[h] || 0, n);
         const smart = Object.entries(smartAll).sort((a, b) => b[1] - a[1])[0];
         await announce(
-          `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n${race.game === "greyhounds" ? "🐕" : "🏇"} <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
+          `⏰ <b>LAST CALL · ${mins} MIN LEFT</b>\n${gameIcon(race)} <b>${esc(race.time)} ${esc(meeting.course)}</b>\n<i>${esc(race.title || "")}</i>\n━━━━━━━━━━━━━━\n` +
           poolLines(pools, race) +
           (anyBets ? "" : `\nNo bets yet — be the first to set the odds! 🚀`) +
           (smart ? `\n🧠 Smart money: ${runnerLabel(race, smart[0])} (${smart[1]} top player${smart[1] > 1 ? "s" : ""})` : ""),
@@ -506,6 +507,23 @@ async function cmdNext(limit) {
   return { text: r.count ? `🔔 <b>COMING UP</b>\n━━━━━━━━━━━━━━\n${r.text}` : r.text, markup: r.markup };
 }
 
+async function cmdDerby() {
+  const now = nowSec();
+  const next = (deps.getDerby?.() || []).flatMap(m => m.races)
+    .map(race => ({ race, close: deps.closeTimeOf(race) })).filter(x => x.close > now + 120).slice(0, 3);
+  if (!next.length) return { text: "No derby scheduled right now.", markup: null };
+  const pools = await Promise.all(next.map(x => deps.poolSummary(x.race)));
+  const lines = next.map(({ race, close }, i) => {
+    const mins = Math.round((close - now) / 60);
+    const when = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+    return `🪙 <b>${esc(race.time)} UK</b> · closes in ${when}\n     💰 ${pools[i].map(p => `${fmt(p.total)} ${esc(p.symbol)}`).join(" · ")}`;
+  });
+  return {
+    text: `🪙 <b>CRYPTO DERBY</b>\n9 coins, 60 minutes, the 3 best % moves win.\n━━━━━━━━━━━━━━\n${lines.join("\n")}`,
+    markup: keyboard([[["🪙 Pick your coin", siteLink("#derby")]]])
+  };
+}
+
 async function cmdDogs() {
   const now = nowSec();
   const next = (deps.getDogs?.() || []).flatMap(m => m.races.map(race => ({ course: m.course, race, close: deps.closeTimeOf(race) })))
@@ -578,11 +596,12 @@ function cmdToday() {
 }
 
 const HELP = `🏇 <b>RADIX ARENA</b>${IS_MAINNET ? "" : " <i>(testnet)</i>"}
-On-chain racing pools on Radix: horses and greyhounds.
+On-chain racing pools on Radix: horses, greyhounds and Crypto Derby.
 ━━━━━━━━━━━━━━
 /next — next 3 races & pools
 /races — all remaining races today
 /dogs — next greyhound races
+/derby — next Crypto Derbies
 /top — all-time leaderboard
 /week — this week's leaderboard
 /today — today's volume
@@ -649,6 +668,7 @@ export async function handleUpdate(update) {
   else if (cmd === "/points") out = await cmdPoints();
   else if (cmd === "/next") out = await cmdNext(3);
   else if (cmd === "/races") out = await cmdNext(30);
+  else if (cmd === "/derby") out = await cmdDerby();
   else if (cmd === "/dogs" || cmd === "/greyhounds") out = await cmdDogs();
   else if (cmd === "/top" || cmd === "/leaderboard") out = cmdTop();
   else if (cmd === "/today") out = cmdToday();
@@ -687,6 +707,7 @@ export async function registerWebhook() {
         { command: "next", description: "Next 3 races & pools" },
         { command: "races", description: "All remaining races today" },
         { command: "dogs", description: "Next greyhound races" },
+        { command: "derby", description: "Next Crypto Derbies" },
         { command: "top", description: "Leaderboard" },
         { command: "today", description: "Today's volume" },
         { command: "week", description: "This week's leaderboard" },

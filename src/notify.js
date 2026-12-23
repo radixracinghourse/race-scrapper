@@ -2,7 +2,7 @@
 // when TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set, and never
 // throws (a Telegram outage must never break settlement).
 import { TELEGRAM, SITE_URL, IS_MAINNET } from "./config.js";
-import { runnerLabel } from "./greyhounds.js";
+import { runnerLabel } from "./games.js";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -66,7 +66,8 @@ export function poolsBlock(pools) {
 }
 
 export function notifyResult(course, race, result, pools) {
-  const who = (n) => esc(runnerLabel(race, n));
+  const pct = (n) => { const c = result.changes?.[n]; return c === undefined ? "" : ` (${c >= 0 ? "+" : ""}${(c * 100).toFixed(2)}%)`; };
+  const who = (n) => esc(runnerLabel(race, n)) + pct(n);
   return announce(
     `🏁 <b>RESULT · ${esc(race.time)} ${esc(course)}</b>\n━━━━━━━━━━━━━━\n` +
     `🥇 ${who(result.first)}\n🥈 ${who(result.second)}\n🥉 ${who(result.third)}\n━━━━━━━━━━━━━━\n` +
@@ -83,15 +84,42 @@ export function notifyFinalized(course, race) {
   );
 }
 
+// One post for both new games (npm run admin -- games announce).
+export function notifyNewGames({ everyHours }) {
+  return announce(
+    `🎉 <b>TWO NEW GAMES ON RADIX ARENA</b>\n━━━━━━━━━━━━━━\n` +
+    `🐕 <b>GREYHOUNDS</b>\nReal races from the UK and Ireland, all day long. Pick a trap, the top 3 share the pool. Next races: /dogs\n\n` +
+    `🪙 <b>CRYPTO DERBY</b>\nBTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX and <b>XRD</b> race for 60 minutes. The 3 best % moves win. A new derby every ${everyHours} hours. Next derbies: /derby\n\n` +
+    `🏍 <b>MotoGP and Formula 1</b> are coming with the new season.\n━━━━━━━━━━━━━━\n` +
+    `Same rules everywhere: one shared pool, split 3:2:1 after a 5% fee. Play with XRD or a token pool.\n` +
+    `Only bet what you can afford to lose. 18+`,
+    keyboard([[["🐕 Greyhounds", siteLink("#greyhounds")], ["🪙 Crypto Derby", siteLink("#derby")]], [["🏇 Horses", siteLink()]]])
+  );
+}
+
+export function notifyDerbyLaunch({ everyHours, minutes }) {
+  return announce(
+    `🪙 <b>NEW: CRYPTO DERBY</b>\n━━━━━━━━━━━━━━\n` +
+    `9 coins. ${minutes} minutes. The 3 with the best % move win.\n\n` +
+    `BTC · ETH · SOL · XRP · DOGE · ADA · LINK · AVAX · <b>XRD</b>\n\n` +
+    `▸ A new derby every ${everyHours} hours, day and night\n` +
+    `▸ Betting closes 2 minutes before the start\n` +
+    `▸ Same rules as the races: one shared pool, split 3:2:1 after a 5% fee\n` +
+    `▸ Prices from public exchanges, so anyone can check the result\n━━━━━━━━━━━━━━\n` +
+    `Next derbies: /derby`,
+    keyboard([[["🪙 Pick your coin", siteLink("#derby")]]])
+  );
+}
+
 export function notifyDogsLaunch() {
   return announce(
     `🐕 <b>NEW: GREYHOUND RACING</b>\n━━━━━━━━━━━━━━\n` +
-    `Real UK greyhound races, all day long.\n\n` +
+    `Real UK and Irish greyhound races, all day long.\n\n` +
     `▸ Pick a trap, the top 3 share the pool\n` +
     `▸ Same rules as the horses: one shared pool, split 3:2:1 after a 5% fee\n` +
     `▸ Bets are on the trap: if a reserve runs from it, your bet stands\n` +
     `▸ Empty trap or cancelled race = full refund\n` +
-    `▸ Official results from GBGB\n━━━━━━━━━━━━━━\n` +
+    `▸ Official results from GBGB and Greyhound Racing Ireland\n━━━━━━━━━━━━━━\n` +
     `Next races: /dogs`,
     keyboard([[["🐕 Pick your trap", siteLink("#greyhounds")]]])
   );

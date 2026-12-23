@@ -103,6 +103,14 @@ export const GREYHOUNDS = {
   maxPoolsPerDay: Number(process.env.GREYHOUNDS_MAX_POOLS_PER_DAY || 80)
 };
 
+// Crypto Derby. DERBY_ENABLED=false hides it (let open races settle first).
+export const DERBY = {
+  enabled: process.env.DERBY_ENABLED !== "false",
+  everyHours: Math.min(24, Math.max(2, Math.floor(Number(process.env.DERBY_EVERY_HOURS) || 3))),
+  minutes: 60,
+  upcoming: 3
+};
+
 export const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
   .split(",").map(s => s.trim()).filter(Boolean);
 

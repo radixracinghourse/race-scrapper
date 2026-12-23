@@ -8,6 +8,9 @@
 //   npm run admin -- pool add <raceId|all> <resource_...>    add a token pool card (one race, or every race)
 //   npm run admin -- pool remove <raceId|all> <resource_...>
 //   npm run admin -- pool official <resource_...|none>         mark the project's own token
+//   npm run admin -- games announce               one group post for both new games
+//   npm run admin -- derby test                   check the price feeds with the last full hour
+//   npm run admin -- derby announce               post the Crypto Derby launch message
 //   npm run admin -- dogs announce                post the greyhound launch message in the group
 //   npm run admin -- season start --budget 50000000 --days 7 --min 100000 [--token resource_...] [--min-xrd N] [--name "Season 1"] [--start YYYY-MM-DD] [--buy https://...]
 //   npm run admin -- season show                  current standings
@@ -19,7 +22,9 @@ import { readRace, submitCancelRace, submitFinalize, getOracleXrdBalance, getRac
 import { loadState } from "../src/persistence.js";
 import { addPool, removePool, refreshPools, extraPoolsFor, checkTokenSafety, setOfficial } from "../src/tokens.js";
 import { startSeason, getSeason, saveSeason, seasonState, computeStandings, getFinal, payoutManifests } from "../src/season.js";
-import { notifyDogsLaunch } from "../src/notify.js";
+import { notifyDogsLaunch, notifyDerbyLaunch, notifyNewGames } from "../src/notify.js";
+import { collectQuotes, readableCoins, enoughCoins, rank, coinSymbol } from "../src/derby.js";
+import { DERBY } from "../src/config.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,6 +96,24 @@ switch (cmd) {
     } else {
       console.log(JSON.stringify(await refreshPools(), null, 2));
     }
+    break;
+  }
+  case "games":
+    if (arg !== "announce") { console.log("usage: games announce"); break; }
+    await notifyNewGames(DERBY);
+    console.log("✅ announcement for both new games sent (check the group)");
+    break;
+  case "derby": {
+    if (arg === "announce") { await notifyDerbyLaunch(DERBY); console.log("✅ launch message sent (check the group)"); break; }
+    if (arg !== "test") { console.log("usage: derby test | derby announce"); break; }
+    const end = Math.floor(Date.now() / 3600000) * 3600, start = end - 3600;
+    console.log(`Checking ${new Date(start * 1000).toISOString()} → ${new Date(end * 1000).toISOString()} (~10s)...\n`);
+    const { quotes, errors } = await collectQuotes(start, end);
+    const coins = readableCoins(quotes);
+    const out = rank(quotes, coins, 2);
+    out?.order.forEach((n, i) => console.log(`${i + 1}. ${coinSymbol(n).padEnd(5)} ${(out.changes[n] * 100).toFixed(3).padStart(8)}%   ${Object.entries(quotes[n]).map(([e, c]) => `${e} ${(c * 100).toFixed(3)}%`).join("  ")}`));
+    for (const [k, v] of Object.entries(errors)) console.log(`⚠️  ${k}: ${v}`);
+    console.log(enoughCoins(coins) ? `\n✅ ${coins.length} of 9 coins readable${coins.includes(9) ? "" : " (XRD is missing, derbies open without it)"}` : "\n❌ not enough coins readable, a derby would NOT open for betting");
     break;
   }
   case "dogs":
@@ -168,5 +191,5 @@ switch (cmd) {
     break;
   }
   default:
-    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove|official | dogs announce | season start|show|end|payout");
+    console.log("commands: balance | races | race <id> | cancel <id> | finalize <id> | pool list|add|remove|official | games announce | dogs announce | derby test|announce | season start|show|end|payout");
 }

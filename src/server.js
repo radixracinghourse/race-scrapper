@@ -14,7 +14,7 @@ import {
 } from "./oracle.js";
 import { saveState, loadState, saveJson, loadJsonStrict } from "./persistence.js";
 import {
-  isDog, runnerLabel, ukToday, fetchDogCard, fetchDogRace, debugDogRace, fetchDogResult, fetchResultList
+  isDog, closeLeadOf, ukToday, fetchDogCard, fetchDogRace, debugDogRace, fetchDogResult, fetchResultList
 } from "./greyhounds.js";
 import { notifyCard, notifyResult, notifyFinalized, notifyCancelled, alertAdmin } from "./notify.js";
 import {
@@ -27,7 +27,12 @@ import {
 } from "./telegram-bot.js";
 import { announce, keyboard, raceLink, siteLink } from "./notify.js";
 import { refreshPools, poolConfig, extraPoolsFor, poolAllowed, metaFor, isXrd, isOfficial, sortPools } from "./tokens.js";
-import { TELEGRAM, WEEKLY_PRIZE_TEXT, GREYHOUNDS } from "./config.js";
+import {
+  isDerby, derbyCard, derbyDueAt, updateSchedule, collectQuotes, readableCoins, enoughCoins, rank, coinSymbol,
+  COINS, CLOSE_LEAD_SEC
+} from "./derby.js";
+import { runnerLabel } from "./games.js";
+import { TELEGRAM, WEEKLY_PRIZE_TEXT, GREYHOUNDS, DERBY } from "./config.js";
 
 process.on("unhandledRejection", (err) => console.error("[fatal] unhandledRejection:", err));
 
@@ -73,12 +78,18 @@ const DOGS_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:greyhounds`;
 let dogMeetings = [];
 let dogsReady = false; // true once the saved greyhound state was read
 
+// Crypto Derby: one extra "meeting" whose races are the scheduled derbies.
+const DERBY_KEY = `race-scraper:${NETWORK_NAME}:${COMPONENT}:derby`;
+let derbyRaces = [];
+let derbyReady = false;
+const derbyMeetings = () => (derbyRaces.length ? [{ course: "Crypto Derby", game: "derby", races: derbyRaces }] : []);
+
 function allMeetings() {
-  return [...todaysCard, ...dogMeetings, ...raceHistory];
+  return [...todaysCard, ...dogMeetings, ...derbyMeetings(), ...raceHistory];
 }
 
 function findRace(raceId, { includeHistory = false } = {}) {
-  const pool = includeHistory ? allMeetings() : [...todaysCard, ...dogMeetings];
+  const pool = includeHistory ? allMeetings() : [...todaysCard, ...dogMeetings, ...derbyMeetings()];
   for (const meeting of pool) {
     const found = meeting.races.find(r => String(r.raceId) === String(raceId));
     if (found) return { meeting, race: found };
@@ -95,7 +106,8 @@ function poolOf(race, resource) {
   return (race.tokenPools[resource] ||= {
     raceId: race.raceId, date: race.date, time: race.time, title: race.title,
     sourceUrl: race.sourceUrl, paymentResource: resource, isTokenPool: true,
-    ...(isDog(race) ? { game: race.game, course: race.course } : {})
+    ...(isDog(race) ? { game: race.game, course: race.course, country: race.country } : {}),
+    ...(isDerby(race) ? { game: race.game, startUnix: race.startUnix, endUnix: race.endUnix } : {})
   });
 }
 
@@ -127,7 +139,8 @@ let stateReady = false;
 function persist() {
   return Promise.all([
     stateReady ? saveState(todaysCard, raceHistory) : null,
-    dogsReady ? saveJson(DOGS_KEY, dogMeetings) : null
+    dogsReady ? saveJson(DOGS_KEY, dogMeetings) : null,
+    derbyReady ? saveJson(DERBY_KEY, derbyRaces) : null
   ]);
 }
 
@@ -168,23 +181,33 @@ function ukLocalTimeToUnixSeconds(dateStr, timeStr) {
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 
-const offTimeOf = (race) => ukLocalTimeToUnixSeconds(race.date, race.time);
-const closeTimeOf = (race) => offTimeOf(race) - 60;
+const offTimeOf = (race) => (isDerby(race) ? race.startUnix : ukLocalTimeToUnixSeconds(race.date, race.time));
+const closeTimeOf = (race) => offTimeOf(race) - (isDerby(race) ? CLOSE_LEAD_SEC : isDog(race) ? closeLeadOf(race) : 60);
 // Earliest moment a result can exist.
-const resultDueAt = (race) => offTimeOf(race) + (isDog(race) ? 120 : 60);
+const resultDueAt = (race) => (isDerby(race) ? derbyDueAt(race) : offTimeOf(race) + (isDog(race) ? 120 : 60));
 // Opening a race on-chain needs a little time before betting closes.
-const openMarginOf = (race) => (isDog(race) ? 120 : 300);
+const openMarginOf = (race) => (isDog(race) || isDerby(race) ? 120 : 300);
 
 // ---------------------------------------------------------------
 // On-chain race creation
 // ---------------------------------------------------------------
 
 async function getValidatedHorseNumbers(race) {
+  if (isDerby(race)) {
+    const main = findRace(race.raceId, { includeHistory: true }).race;
+    // Never take bets on a coin we could not settle; the first pool fixes the line-up.
+    if (!main.coins) {
+      const feeds = await derbyFeedCheck();
+      if (!enoughCoins(feeds.coins)) throw new Error("price feeds are unavailable");
+      main.coins = [...feeds.coins];
+    }
+    return main.coins;
+  }
   if (isDog(race)) {
     const main = findRace(race.raceId, { includeHistory: true }).race;
     // The traps are frozen by the first pool, so every pool matches.
     if (!main.dogs) {
-      const { horses } = await fetchDogRace(main.sourceUrl);
+      const { horses } = await fetchDogRace(main);
       main.dogs = Object.fromEntries(horses.map(h => [h.number, h.name]));
     }
     return Object.keys(main.dogs).map(Number);
@@ -287,11 +310,11 @@ app.get("/api/greyhounds", (req, res) => {
   const global = new Set(cfg.all || []);
   const today = ukToday();
   const view = (r) => ({
-    raceId: r.raceId, game: r.game, date: r.date, time: r.time, title: r.title,
+    raceId: r.raceId, game: r.game, date: r.date, time: r.time, title: r.title, closeLeadSec: closeLeadOf(r),
     onChainRaceId: r.onChainRaceId, tokenPools: r.tokenPools,
     extraPools: extraPoolsFor(r.raceId).map(res => ({ resource: res, symbol: cfg.meta?.[res]?.symbol || "TOKEN", scope: global.has(res) ? "all" : "race" }))
   });
-  const all = dogMeetings.map(m => ({ course: m.course, game: m.game, date: m.date, races: m.races.map(view) }));
+  const all = dogMeetings.map(m => ({ course: m.course, game: m.game, country: countryOf(m), date: m.date, races: m.races.map(view) }));
   res.json({
     enabled: GREYHOUNDS.enabled && dogsReady,
     meetings: all.filter(m => m.date === today),
@@ -304,10 +327,29 @@ app.get("/api/greyhounds", (req, res) => {
 app.get("/api/greyhounds/debug", expensiveLimiter, async (req, res) => {
   try {
     const races = dogMeetings.flatMap(m => m.races);
-    const race = races.find(r => r.raceId === req.query.race) || races.find(r => closeTimeOf(r) > nowSec());
-    if (!race) return res.json({ error: dogsError || "no upcoming greyhound race loaded" });
-    res.json({ race: `${race.time} ${race.course}`, ...(await debugDogRace(race.sourceUrl)) });
+    const race = races.find(r => r.raceId === req.query.race) || races.find(r => closeTimeOf(r) > nowSec() && (!req.query.country || countryOf(r) === req.query.country));
+    if (!race) return res.json({ error: Object.values(dogsError).join("; ") || "no upcoming greyhound race loaded" });
+    res.json({ race: `${race.time} ${race.course}`, ...(await debugDogRace(race)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Crypto Derby: upcoming, running and recent races.
+app.get("/api/derby", (req, res) => {
+  const cfg = poolConfig();
+  const global = new Set(cfg.all || []);
+  const now = nowSec();
+  res.json({
+    enabled: DERBY.enabled && derbyReady,
+    course: "Crypto Derby", game: "derby", minutes: DERBY.minutes, everyHours: DERBY.everyHours,
+    coins: COINS.map(({ number, symbol, name, color }) => ({ number, symbol, name, color })),
+    races: derbyRaces.map(r => ({
+      raceId: r.raceId, game: r.game, date: r.date, time: r.time, title: r.title,
+      startUnix: r.startUnix, endUnix: r.endUnix, onChainRaceId: r.onChainRaceId, tokenPools: r.tokenPools,
+      live: now < r.endUnix + 3600 ? r.live : undefined,
+      outcome: r.outcome && { order: r.outcome.order, changes: r.outcome.changes, void: r.outcome.void },
+      extraPools: extraPoolsFor(r.raceId).map(res => ({ resource: res, symbol: cfg.meta?.[res]?.symbol || "TOKEN", scope: global.has(res) ? "all" : "race" }))
+    }))
+  });
 });
 
 // Adds token display info + smart money to a pool response.
@@ -547,11 +589,15 @@ const raceCardCache = new Map();
 app.get("/api/races/:raceId/card", expensiveLimiter, async (req, res) => {
   const found = findRace(req.params.raceId);
   if (!found) return res.status(404).json({ error: "Race not found in today's card" });
+  if (isDerby(found.race)) {
+    const coins = found.race.coins || (derbyFeeds && enoughCoins(derbyFeeds.coins) ? derbyFeeds.coins : COINS.map(c => c.number));
+    return res.json(derbyCard(coins));
+  }
   const { raceId } = req.params;
   const cached = raceCardCache.get(raceId);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) return res.json(cached.data);
   try {
-    const card = await (isDog(found.race) ? fetchDogRace : fetchRaceCard)(found.race.sourceUrl);
+    const card = isDog(found.race) ? await fetchDogRace(found.race) : await fetchRaceCard(found.race.sourceUrl);
     raceCardCache.set(raceId, { data: card, at: Date.now() });
     res.json(card);
   } catch (err) {
@@ -572,9 +618,10 @@ app.get("/api/status", async (req, res) => {
       oracleXrd,
       persistence: UPSTASH_CONFIGURED ? "upstash" : "memory-only",
       meetingsToday: todaysCard.length,
+      derby: { enabled: DERBY.enabled, ready: derbyReady, coins: derbyFeeds?.coins.map(coinSymbol) || null, errors: derbyFeeds?.errors || null },
       greyhounds: {
         enabled: GREYHOUNDS.enabled, ready: dogsReady, date: dogMeetings.at(-1)?.date || null,
-        racesToday: dogMeetings.filter(m => m.date === ukToday()).reduce((n, m) => n + m.races.length, 0),
+        racesToday: Object.fromEntries(["GB", "IE"].map(c => [c, dogMeetings.filter(m => m.date === ukToday() && countryOf(m) === c).reduce((n, m) => n + m.races.length, 0)])),
         poolsOpenedToday: dogPoolsOpenedToday(), lastError: dogsError
       },
       lastResultTick,
@@ -738,7 +785,11 @@ cron.schedule("*/30 * * * * *", async () => {
 
       try {
         let result;
-        if (isDog(race)) {
+        if (isDerby(race)) {
+          const outcome = findRace(race.raceId, { includeHistory: true }).race.outcome;
+          if (outcome?.void) { await cancelRace(meeting, race, outcome.void); continue; }
+          if (outcome) result = { first: outcome.order[0], second: outcome.order[1], third: outcome.order[2], nonRunners: [], changes: outcome.changes };
+        } else if (isDog(race)) {
           result = await stableDogResult(findRace(race.raceId, { includeHistory: true }).race);
           if (result?.cancel) { await cancelRace(meeting, race, result.cancel); continue; }
         } else {
@@ -824,9 +875,10 @@ cron.schedule("*/2 * * * *", async () => {
 // ---------------------------------------------------------------
 // Greyhounds: card, winners, stable results
 // ---------------------------------------------------------------
-let dogsError = null;
+const countryOf = (x) => x.country || "GB";
+const dogsError = {}; // country -> message
 let dogWinners = [];
-let dogCardAt = 0;
+const dogCardAt = {}; // country -> { at, ok, count }
 let dogsTickRunning = false;
 
 function dogPoolsOpenedToday() {
@@ -847,6 +899,27 @@ async function stableDogResult(main) {
   return Date.now() - prev.at >= 60000 ? result : null;
 }
 
+async function mergeDogCard(country, fresh) {
+  const mine = dogMeetings.filter(m => countryOf(m) === country);
+  // Keep existing race objects: they carry on-chain ids and state.
+  const old = new Map(mine.flatMap(m => m.races).map(r => [r.raceId, r]));
+  const freshIds = new Set(fresh.flatMap(m => m.races).map(r => r.raceId));
+  for (const m of fresh) m.races = m.races.map(r => {
+    const prev = old.get(r.raceId);
+    // Never move the off time of a race that is already on-chain.
+    return !prev ? r : poolsOf(prev).some(p => p.onChainRaceId || p.pendingCreateIntent) ? prev : Object.assign(prev, r);
+  });
+  // Anything else is only kept if it was opened on-chain (max 7 days once settled).
+  const done = (p) => p.finalized || p.cancelled || p.noBets;
+  const keep = mine.map(m => ({
+    ...m, races: m.races.filter(r => !freshIds.has(r.raceId) &&
+      poolsOf(r).some(p => p.pendingCreateIntent || (p.onChainRaceId && (!done(p) || Date.now() - Date.parse(`${r.date}T00:00:00Z`) < 7 * 86400e3))))
+  })).filter(m => m.races.length);
+  dogMeetings = [...dogMeetings.filter(m => countryOf(m) !== country), ...keep, ...fresh];
+  await persist();
+  console.log(`[dogs] ${country} card: ${fresh.length} meetings, ${freshIds.size} races`);
+}
+
 async function dogsTick() {
   if (!GREYHOUNDS.enabled || !stateReady || dogsTickRunning) return;
   dogsTickRunning = true;
@@ -856,41 +929,102 @@ async function dogsTick() {
       dogsReady = true;
     }
     const today = ukToday();
-    const haveToday = dogMeetings.some(m => m.date === today);
-    if (Date.now() - dogCardAt > (haveToday ? 3 * 3600e3 : 10 * 60e3)) {
-      dogCardAt = Date.now();
-      const fresh = await fetchDogCard();
-      if (!fresh.length) throw new Error("no greyhound meetings found on the racecards page");
-      // Keep existing race objects: they carry on-chain ids and state.
-      const old = new Map(dogMeetings.flatMap(m => m.races).map(r => [r.raceId, r]));
-      const freshIds = new Set(fresh.flatMap(m => m.races).map(r => r.raceId));
-      for (const m of fresh) m.races = m.races.map(r => {
-        const prev = old.get(r.raceId);
-        // Never move the off time of a race that is already on-chain.
-        return !prev ? r : poolsOf(prev).some(p => p.onChainRaceId || p.pendingCreateIntent) ? prev : Object.assign(prev, r);
-      });
-      // Anything else is only kept if it was opened on-chain (max 7 days once settled).
-      const done = (p) => p.finalized || p.cancelled || p.noBets;
-      const keep = dogMeetings.map(m => ({
-        ...m, races: m.races.filter(r => !freshIds.has(r.raceId) &&
-          poolsOf(r).some(p => p.pendingCreateIntent || (p.onChainRaceId && (!done(p) || Date.now() - Date.parse(`${r.date}T00:00:00Z`) < 7 * 86400e3))))
-      })).filter(m => m.races.length);
-      dogMeetings = [...keep, ...fresh];
-      dogsError = null;
-      await persist();
-      console.log(`[dogs] card: ${fresh.length} meetings, ${freshIds.size} races`);
+    // UK and Ireland load on their own: trouble with one never hides the other.
+    for (const country of ["GB", "IE"]) {
+      const last = dogCardAt[country];
+      const every = !last ? 0 : !last.ok ? 10 * 60e3 : last.count && last.date === today ? 3 * 3600e3 : 45 * 60e3;
+      if (last && Date.now() - last.at < every && last.date === today) continue;
+      try {
+        const fresh = await fetchDogCard(country, today);
+        await mergeDogCard(country, fresh);
+        dogCardAt[country] = { at: Date.now(), ok: true, count: fresh.length, date: today };
+        delete dogsError[country];
+      } catch (err) {
+        dogCardAt[country] = { at: Date.now(), ok: false, date: today };
+        dogsError[country] = err.message;
+        console.error(`[dogs] ${country} card failed:`, err.message);
+      }
     }
     dogWinners = (await fetchResultList(today)).slice(0, 10).map(i => ({
       time: String(i.raceTime).slice(0, 5), course: i.trackName, trap: Number(i.trapNumber), dog: i.dogName
     }));
+    delete dogsError.tick;
   } catch (err) {
-    dogsError = err.message;
+    dogsError.tick = err.message;
     console.error("[dogs] tick failed:", err.message);
   } finally {
     dogsTickRunning = false;
   }
 }
 cron.schedule("20 */3 * * * *", () => dogsTick());
+
+// ---------------------------------------------------------------
+// Crypto Derby: schedule, live standings, outcome
+// ---------------------------------------------------------------
+let derbyFeeds = null; // { coins: [readable numbers], errors, at }
+let derbyTickRunning = false;
+
+async function derbyFeedCheck() {
+  if (derbyFeeds && Date.now() - derbyFeeds.at < 6 * 60 * 1000) return derbyFeeds;
+  const end = Math.floor(nowSec() / 60) * 60 - 60;
+  const { quotes, errors } = await collectQuotes(end - 900, end);
+  derbyFeeds = { coins: readableCoins(quotes), errors, at: Date.now() };
+  if (derbyFeeds.coins.length < COINS.length) console.warn("[derby] feeds missing:", JSON.stringify(errors));
+  return derbyFeeds;
+}
+
+async function derbyTick() {
+  if (!DERBY.enabled || !stateReady || derbyTickRunning) return;
+  derbyTickRunning = true;
+  try {
+    if (!derbyReady) {
+      derbyRaces = (await loadJsonStrict(DERBY_KEY)) || [];
+      derbyReady = true;
+    }
+    const now = nowSec();
+    let changed = updateSchedule(derbyRaces, now);
+
+    for (const r of derbyRaces) {
+      const coins = r.coins || null; // fixed once the race is on-chain
+      // live standings once a minute while the race runs
+      if (now >= r.startUnix + 660 && now < r.endUnix && (!r.live || now - r.live.at >= 60)) {
+        const { quotes } = await collectQuotes(r.startUnix, Math.floor(now / 60) * 60 - 60);
+        const live = rank(quotes, coins || readableCoins(quotes, 1), 1);
+        if (live) r.live = { changes: live.changes, order: live.order, at: now };
+      }
+      // final outcome, retried every minute (exchanges keep hours of candles)
+      if (now >= derbyDueAt(r) && !r.outcome && now < r.endUnix + 5 * 3600 && now - (r.triedAt || 0) >= 60) {
+        r.triedAt = now;
+        const { quotes, errors } = await collectQuotes(r.startUnix, r.endUnix);
+        const outcome = rank(quotes, coins || readableCoins(quotes), 2);
+        if (outcome) {
+          r.outcome = { ...outcome, quotes };
+          delete r.live;
+          changed = true;
+          console.log(`[derby] ${r.date} ${r.time}: ${outcome.order.map(coinSymbol).join(" > ")}`);
+        } else {
+          console.warn(`[derby] ${r.date} ${r.time}: no agreed result yet`, JSON.stringify(errors));
+        }
+      }
+      // XRD is a thin market: tell the operator when a pool gets big
+      // enough that pushing its price could pay off.
+      if (r.onChainRaceId && !r.bigPoolAlert && now >= closeTimeOf(r) && now < r.endUnix) {
+        const pool = await readRace(r.onChainRaceId).catch(() => null);
+        if (pool) {
+          r.bigPoolAlert = true;
+          if (parseFloat(pool.totalPool) >= 250000) alertAdmin(`Big Crypto Derby pool: <b>${Math.round(pool.totalPool)} XRD</b> (${r.time} UK). Keep an eye on the XRD price until it ends.`);
+        }
+      }
+    }
+    if (changed) await persist();
+    await derbyFeedCheck(); // keeps the check warm, so opening a race is fast
+  } catch (err) {
+    console.error("[derby] tick failed:", err.message);
+  } finally {
+    derbyTickRunning = false;
+  }
+}
+cron.schedule("15,45 * * * * *", () => derbyTick());
 
 // Hourly oracle balance check — the server pays every fee.
 cron.schedule("15 * * * *", async () => {
@@ -914,6 +1048,7 @@ cron.schedule("* * * * *", () => updateLeaderboard());
 initBot({
   getMeetings: () => todaysCard,
   getDogs: () => dogMeetings,
+  getDerby: derbyMeetings,
   readRaces,
   closeTimeOf,
   getLeaderboard,
